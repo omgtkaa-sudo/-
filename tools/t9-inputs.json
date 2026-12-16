@@ -1,0 +1,26 @@
+{
+  "dictionaries": {
+    "ru": "https://raw.githubusercontent.com/danakt/russian-words/d68c007fe9260d2d40ce413f13f77335c5af1e62/",
+    "en": "https://raw.githubusercontent.com/dwyl/english-words/20f5cc9b3f0ccc8ce45d814c532b7c2031bba31c/",
+    "frequency": "https://raw.githubusercontent.com/hermitdave/FrequencyWords/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018/"
+  },
+  "evaluation": {
+    "ru": "https://huggingface.co/datasets/ai-forever/spellcheck_punctuation_benchmark/resolve/efa1663eade2afd35c8569fb149f94751c3cbfc0/data/RUSpellRU/",
+    "en": "https://norvig.com/"
+  },
+  "sha256": {
+    "benchmark.md": "e03cb57d98d5f2326da68fd96efe5632a8cbd604bf175602afd10d0857df28e5",
+    "en-dev.txt": "a5a152f32d66001fd9762e6745357a744e415eae064bd8cb2f4a42471f850724",
+    "en-test.txt": "72f64bbfa60ef1a41eabd408fb3f6daff6c54f1944cb919efbf1e1449296b0a3",
+    "en_full.txt": "7fea67ab954e2c01df6c608c9826e594cf36f8823b3243554f88245fb75dc506",
+    "LICENSE": "4ac8d70266a80fb616c98267b2c497f5004dc7797be6b89e628d5b31b37ca344",
+    "LICENSE.md": "b5065838cbac452dfc855ba6e6e031481ad2c68406f70d21ead9321374653e6c",
+    "ru-dev.json": "5abf7c38ee25f5085f820704bf9b737d57392e3c079b25d3192d3f404c505d73",
+    "ru-test.json": "bf8dc840e9bcaef4ce3285a041dc7ef83f59566679c9a85231c0984e9cf6278f",
+    "russian.txt": "ba83a6c3b175e0a2258c775bd0d375aebdb005512bbb03bf85d43181a4786bf8",
+    "russian_surnames.txt": "26cc4fe57abb805feea11090cc5e62b1a8576525b3ca019f1f0a92039b089f12",
+    "ru_full.txt": "32dfd94138aea2667ec455dcc8512029e39bd4b8ea70b09410d569b69d511a30",
+    "words_alpha.txt": "3ed0c94610d8bcf7c11bbb49c56aa49c7234d32b66824df91f554169e572da48",
+    "word_list_moby_credits.txt": "9c811bc1dba2e55c35ad8328ce2e3a5385863b894acd699de7c65e878df8952f"
+  }
+}

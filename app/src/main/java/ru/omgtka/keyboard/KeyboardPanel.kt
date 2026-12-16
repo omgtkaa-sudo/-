@@ -1,0 +1,649 @@
+package ru.omgtka.keyboard
+
+import android.graphics.*
+import android.graphics.drawable.GradientDrawable
+import android.os.*
+import android.view.*
+import android.view.accessibility.*
+import android.widget.*
+import java.util.Locale
+import kotlin.math.*
+
+internal fun imeBottomPadding(navigation:Int,overlay:Int,alreadyReserved:Int):Int =
+ (max(navigation,overlay)-alreadyReserved.coerceAtLeast(0)).coerceAtLeast(0)
+
+class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
+ val density=resources.displayMetrics.density
+ fun dp(n:Float)=n*density
+ val backgroundColor get()=if(ime.dark())Color.rgb(35,35,39)else Color.rgb(222,224,230)
+ val keyColor get()=if(ime.dark())Color.rgb(76,76,82)else Color.WHITE
+ val ink get()=if(ime.dark())Color.WHITE else Color.rgb(24,24,28)
+ val muted get()=if(ime.dark())Color.rgb(183,184,193)else Color.rgb(80,82,90)
+ val actionColor get()=if(ime.dark())Color.rgb(52,53,60)else Color.rgb(187,191,201)
+ val accent get()=if(ime.dark())Color.rgb(168,201,255)else Color.rgb(25,87,195)
+ lateinit var keys:KeysView;private lateinit var candidateRow:LinearLayout;private lateinit var content:LinearLayout
+ private val candidateButtons=ArrayList<TextView>()
+ private var candidateValues=emptyList<String>()
+ private var candidateUndo=false
+ private var candidateCanSave=false
+ private var candidateAddSlot=false
+ private val regularCandidateFont=Typeface.create("sans-serif",Typeface.NORMAL)
+ private val emphasizedCandidateFont=Typeface.create("sans-serif-medium",Typeface.NORMAL)
+ private val candidateDividerColor get()=if(ime.dark())0x52EDEDF4 else 0x4D555767
+ private val candidateSurface get()=if(ime.dark())0xFF51525A.toInt()else 0xFFFDFDFF.toInt()
+ private var candidateContext:KeyboardService.CandidateContext?=null
+ var candidateLayoutRevision=0;private set
+ private var inlineViews=emptyList<View>()
+ fun setInlineSuggestions(views:List<View>){inlineViews=views.take(3);if(::candidateRow.isInitialized&&emojiView==null&&!ime.voiceActive){candidateLayoutRevision++;candidateRow.removeAllViews();candidateButtons.clear();if(inlineViews.isNotEmpty())renderInlineSuggestions()}}
+ fun forgetCandidates(){
+  candidateContext=null
+  candidateValues=emptyList()
+  candidateButtons.clear()
+  candidateRow.removeAllViews()
+  candidateLayoutRevision++
+ }
+ private fun renderInlineSuggestions(){
+  if(inlineViews.isEmpty()||candidateRow.childCount>0)return
+  val scroll=HorizontalScrollView(context).apply{isHorizontalScrollBarEnabled=false;contentDescription="Автозаполнение"}
+  val row=LinearLayout(context).apply{orientation=HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(6f).toInt(),0,dp(6f).toInt(),0)}
+  inlineViews.forEach{view->(view.parent as? ViewGroup)?.removeView(view);row.addView(view,LayoutParams(-2,dp(40f).toInt()).apply{marginEnd=dp(6f).toInt()})}
+  scroll.addView(row,ViewGroup.LayoutParams(-2,-1));candidateRow.addView(scroll,LayoutParams(-1,-1))
+ }
+ private var emojiView:LinearLayout?=null
+ private val emojiTypeface by lazy { Typeface.createFromAsset(context.assets,"fonts/NotoColorEmoji.ttf") }
+ var trackpadActive=false
+ private var dismissEligible=false;private var dismissing=false;private var dismissX=0f;private var dismissY=0f
+ fun resetDismissGesture(){animate().cancel();translationY=0f;dismissEligible=false;dismissing=false}
+ override fun onInterceptTouchEvent(event:MotionEvent):Boolean{
+  when(event.actionMasked){
+   MotionEvent.ACTION_DOWN->{resetDismissGesture();dismissX=event.rawX;dismissY=event.rawY;dismissEligible=event.y<=dp(42f)&&!trackpadActive}
+   MotionEvent.ACTION_POINTER_DOWN->{dismissEligible=false}
+   MotionEvent.ACTION_MOVE->if(dismissEligible&&event.pointerCount==1){
+    val dx=event.rawX-dismissX;val dy=event.rawY-dismissY
+    if(abs(dx)>dp(20f)||dy< -dp(12f))dismissEligible=false
+    else if(dy>dp(40f)&&dy>abs(dx)*1.5f){dismissing=true;cancelGesture();return true}
+   }
+   MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{dismissEligible=false}
+  }
+  return super.onInterceptTouchEvent(event)
+ }
+ override fun onTouchEvent(event:MotionEvent):Boolean{
+  if(!dismissing)return super.onTouchEvent(event)
+  when(event.actionMasked){
+   MotionEvent.ACTION_MOVE->translationY=(event.rawY-dismissY).coerceIn(0f,height.toFloat())
+   MotionEvent.ACTION_UP->{val hide=event.rawY-dismissY>=dp(64f);dismissing=false;dismissEligible=false;if(hide)ime.dismissFromSwipe()else animate().translationY(0f).setDuration(120).start()}
+   MotionEvent.ACTION_CANCEL->{dismissing=false;dismissEligible=false;animate().translationY(0f).setDuration(120).start()}
+   MotionEvent.ACTION_POINTER_DOWN->{resetDismissGesture()}
+  }
+  return true
+ }
+ init{orientation=VERTICAL;importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO;isFocusable=false;rebuild()}
+ // The system can draw navigation controls in the IME window. Reserve only the
+ // part that actually overlaps our panel. Some vendors already inset its parent.
+ private val windowPosition=IntArray(2)
+ private val syncBar=ViewTreeObserver.OnGlobalLayoutListener { syncNavigationInset() }
+ override fun onAttachedToWindow(){
+  super.onAttachedToWindow()
+  viewTreeObserver.addOnGlobalLayoutListener(syncBar)
+  requestApplyInsets()
+ }
+ override fun onDetachedFromWindow(){
+  if(viewTreeObserver.isAlive)viewTreeObserver.removeOnGlobalLayoutListener(syncBar)
+  super.onDetachedFromWindow()
+ }
+ override fun onApplyWindowInsets(insets:WindowInsets):WindowInsets {
+  val result=super.onApplyWindowInsets(insets)
+  post { if(isAttachedToWindow)syncNavigationInset() }
+  return result
+ }
+ @Suppress("DEPRECATION")
+ private fun syncNavigationInset(){
+  if(!isLaidOut || translationY!=0f || !isShown)return
+  val decor=rootView as? ViewGroup ?:return
+  val bars=rootWindowInsets ?:return
+  val nav=if(Build.VERSION.SDK_INT>=30)bars.getInsets(WindowInsets.Type.navigationBars()).bottom else bars.systemWindowInsetBottom
+  // On Android 17 the IME's switcher is sometimes taller than the gesture strip.
+  // Inspect the on-screen geometry of the bottom overlay, without private APIs.
+  var overlay=0
+  for(i in 0 until decor.childCount){
+   val child=decor.getChildAt(i)
+   if(child.visibility!=VISIBLE || child.width!=decor.width || child.bottom!=decor.height)continue
+   val lp=child.layoutParams as? FrameLayout.LayoutParams ?:continue
+   if((lp.gravity and Gravity.VERTICAL_GRAVITY_MASK)==Gravity.BOTTOM && child.height in 1..dp(96f).roundToInt()){
+    overlay=max(overlay,child.height)
+   }
+  }
+  getLocationInWindow(windowPosition)
+  val gap=decor.height-windowPosition[1]-height
+  val needed=imeBottomPadding(nav,overlay,gap)
+  if(needed!=paddingBottom)setPadding(paddingLeft,paddingTop,paddingRight,needed)
+ }
+ fun shape(color:Int,r:Float=9f)=GradientDrawable().apply{setColor(color);cornerRadius=dp(r)}
+ fun button(label:String,fitLabel:Boolean=false,action:()->Unit):TextView=object:TextView(context){
+  // The prediction strip is measured in a weighted row. Resolve font size in that
+  // same pass so the very first frame after a keystroke already shows the word.
+  override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
+   if(fitLabel && text.isNotEmpty()){
+    val room=MeasureSpec.getSize(widthMeasureSpec)-paddingLeft-paddingRight-dp(3f)
+    if(room>0 && MeasureSpec.getMode(widthMeasureSpec)!=MeasureSpec.UNSPECIFIED){
+     val target=when(tag){2->14f;3->16f;else->17f}
+     val sp=android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,1f,resources.displayMetrics)
+     val maxSize=minOf(dp(24f),target*sp)
+     val minSize=minOf(dp(15f),11f*sp)
+     val actual=paint.measureText(text,0,text.length)
+     val size=if(actual>0f)(textSize*room/actual).coerceIn(minSize,maxSize)else maxSize
+     if(abs(textSize-size)>.25f)setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,size)
+    }
+   }
+   super.onMeasure(widthMeasureSpec,heightMeasureSpec)
+  }
+  private val iconPaint=Paint(3);private val iconBounds=RectF();override fun onDraw(c:Canvas){val name=text.toString();if(name!="◎"&&name!="♩"&&name!="⚙"){super.onDraw(c);return};val p=iconPaint.apply{color=ink;style=Paint.Style.STROKE;strokeWidth=dp(1.7f);strokeCap=Paint.Cap.ROUND};val cx=width/2f;val cy=height/2f
+ if(name=="⚙"){c.drawCircle(cx,cy,dp(6f),p);c.drawCircle(cx,cy,dp(2f),p);for(i in 0..7){val a=i*Math.PI/4;c.drawLine(cx+dp(6f)*kotlin.math.cos(a).toFloat(),cy+dp(6f)*kotlin.math.sin(a).toFloat(),cx+dp(10f)*kotlin.math.cos(a).toFloat(),cy+dp(10f)*kotlin.math.sin(a).toFloat(),p)}}else if(name=="◎"){c.drawCircle(cx,cy,dp(10f),p);c.drawOval(iconBounds.apply{set(cx-dp(5f),cy-dp(10f),cx+dp(5f),cy+dp(10f))},p);c.drawLine(cx-dp(10f),cy,cx+dp(10f),cy,p);c.drawLine(cx-dp(8f),cy-dp(5f),cx+dp(8f),cy-dp(5f),p);c.drawLine(cx-dp(8f),cy+dp(5f),cx+dp(8f),cy+dp(5f),p)}else{c.drawRoundRect(iconBounds.apply{set(cx-dp(4f),cy-dp(11f),cx+dp(4f),cy+dp(3f))},dp(4f),dp(4f),p);c.drawArc(iconBounds.apply{set(cx-dp(8f),cy-dp(6f),cx+dp(8f),cy+dp(8f))},0f,180f,false,p);c.drawLine(cx,cy+dp(8f),cx,cy+dp(12f),p);c.drawLine(cx-dp(4f),cy+dp(12f),cx+dp(4f),cy+dp(12f),p)}
+ }}.apply{text=label;textSize=17f;gravity=Gravity.CENTER;setTextColor(ink);setPadding(0,dp(8f).toInt(),0,dp(8f).toInt());isClickable=true;isFocusable=true;contentDescription=label;setOnClickListener{ime.haptic();action()};background=shape(Color.TRANSPARENT);accessibilityDelegate=object:View.AccessibilityDelegate(){override fun onInitializeAccessibilityNodeInfo(host:View,info:AccessibilityNodeInfo){super.onInitializeAccessibilityNodeInfo(host,info);info.className="android.widget.Button"}}}
+ fun updateMaterial(){val alpha=if(ime.glassActive)205 else 255
+  val top=if(ime.dark())Color.argb(alpha,44,45,52)else Color.argb(alpha,236,238,244)
+  val bottom=if(ime.dark())Color.argb(alpha,31,32,38)else Color.argb(alpha,222,225,232)
+  background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,intArrayOf(top,bottom)).apply{cornerRadii=floatArrayOf(dp(18f),dp(18f),dp(18f),dp(18f),0f,0f,0f,0f)}
+ }
+ fun rebuild(){emojiView=null;candidateLayoutRevision++;candidateButtons.clear();candidateValues=emptyList();removeAllViews();updateMaterial()
+  candidateRow=LinearLayout(context).apply{orientation=HORIZONTAL;gravity=Gravity.CENTER_VERTICAL};addView(candidateRow,LayoutParams(-1,dp(42f).toInt()))
+  content=LinearLayout(context).apply{orientation=HORIZONTAL;gravity=Gravity.CENTER};addView(content,LayoutParams(-1,-2))
+  val hand=ime.prefs.getString("hand","center")
+  if(hand=="right")content.addView(button("›"){ime.prefs.edit().putString("hand","center").apply();rebuild()},LayoutParams(0,-1,0.18f))
+  keys=KeysView(this);content.addView(keys,LayoutParams(0,dp(if(resources.configuration.orientation==2)180f else 216f).toInt(),0.82f))
+  if(hand=="left")content.addView(button("‹"){ime.prefs.edit().putString("hand","center").apply();rebuild()},LayoutParams(0,-1,0.18f))
+  val footer=LinearLayout(context).apply{gravity=Gravity.CENTER_VERTICAL;setPadding(dp(12f).toInt(),0,dp(12f).toInt(),0)}
+  val globe=button("◎"){ime.key(KeyboardModel.LANGUAGE)};globe.contentDescription="Переключить русский и английский";globe.setOnLongClickListener{languageMenu();true};footer.addView(globe,LayoutParams(dp(48f).toInt(),-1))
+  if(ime.inputLayout.kind==InputKind.TEXT)footer.addView(View(context),LayoutParams(0,-1,1f))else footer.addView(button(ime.enterLabel().let{if(it=="↵")"Ввод"else it}){ime.key(KeyboardModel.ENTER)}.apply{setTextColor(accent)},LayoutParams(0,-1,1f))
+  
+  footer.addView(button("♩"){ime.voice()}.apply{contentDescription="Диктовка"},LayoutParams(dp(44f).toInt(),-1));addView(footer,LayoutParams(-1,dp(44f).toInt()))
+  setCandidates(emptyList())
+ }
+ fun updateKeys(){if(::keys.isInitialized)keys.invalidateKeys()}
+ fun cancelGesture(){if(::keys.isInitialized)keys.cancel()}
+ fun showKeys(){resetDismissGesture();rebuild();ime.refreshCandidates()}
+ fun showTransientMessage(message:String){
+  candidateLayoutRevision++
+  candidateButtons.clear();candidateRow.removeAllViews();candidateRow.addView(TextView(context).apply{text=message;textSize=13f;setTextColor(muted);gravity=Gravity.CENTER},LayoutParams(-1,-1))
+  ime.handler.postDelayed({if(!ime.isDecodingGesture&&!ime.voiceActive){candidateLayoutRevision++;ime.refreshCandidates()}},1150)
+ }
+ fun showVoiceStatus(message:String){if(emojiView!=null)showKeys();candidateLayoutRevision++;candidateButtons.clear();candidateRow.removeAllViews();candidateRow.addView(button(message){ime.stopVoice()},LayoutParams(-1,-1))}
+ fun setCandidates(
+  values:List<String>, original:Boolean=true, misspelled:Boolean=false,
+  snapshot:KeyboardService.CandidateContext?=null, automatic:String?=null,
+  undoFirst:Boolean=false,canSave:Boolean=false
+ ){
+  if(ime.voiceActive||emojiView!=null)return
+  if(inlineViews.isNotEmpty()){renderInlineSuggestions();return}
+  candidateValues=values.take(3)
+  candidateContext=if(candidateValues.isEmpty())null else snapshot?:ime.candidateContext()
+  candidateUndo=undoFirst
+  candidateCanSave=canSave && original
+  candidateAddSlot=candidateCanSave && candidateValues.size==2
+  if(candidateValues.isEmpty()){
+   candidateButtons.clear()
+   val message=if(ime.privateField)"Защищённый ввод"else if(ime.prose && ime.lexicon==null)"Подготовка словаря…"else ""
+   val existing=candidateRow.getChildAt(0)as? TextView
+   if(candidateRow.childCount==1&&existing!=null&&!existing.isClickable){if(existing.text.toString()!=message)existing.text=message;return}
+   candidateRow.removeAllViews()
+   candidateRow.addView(TextView(context).apply{text=message;textSize=12f;setTextColor(muted);gravity=Gravity.CENTER},LayoutParams(-1,-1))
+   return
+  }
+  val count=candidateValues.size+if(candidateAddSlot)1 else 0
+  if(candidateButtons.size!=count){
+   candidateRow.removeAllViews();candidateButtons.clear()
+   for(i in 0 until count){
+    val item=button("",fitLabel=true){
+     if(candidateContext!=ime.candidateContext()){ime.refreshCandidates()}
+     else if(i==0 && candidateUndo)ime.restoreOriginal()
+     else if(i==2 && candidateAddSlot)ime.keepPersonalWord(candidateValues.first())
+     else candidateValues.getOrNull(i)?.let{ime.pickCandidate(it)}
+    }.apply{
+     maxLines=1;includeFontPadding=false
+     setPadding(dp(6f).toInt(),0,dp(6f).toInt(),0)
+     ellipsize=android.text.TextUtils.TruncateAt.END
+     if(i==0)setOnLongClickListener{
+      if(candidateCanSave && candidateContext==ime.candidateContext()){
+       candidateValues.firstOrNull()?.let{ime.keepPersonalWord(it)}
+       true
+      }else false
+     }
+    }
+    candidateButtons.add(item)
+    candidateRow.addView(item,LayoutParams(0,-1,1f))
+    if(i<count-1)candidateRow.addView(View(context).apply{
+     setBackgroundColor(candidateDividerColor)
+     importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO
+    },LayoutParams(maxOf(1,dp(.65f).toInt()),dp(19f).toInt()))
+   }
+  }
+  candidateButtons.forEachIndexed{i,item->
+   val add=i==2 && candidateAddSlot
+   val value=if(add)"В словарь" else candidateValues[i]
+   val isUndo=i==0 && undoFirst
+   val highlighted=i==1 && value==automatic
+   val typo=i==0 && misspelled
+   val label=when{
+    add->"+  В словарь"
+    isUndo->"↶  $value"
+    i==0 && original->"“$value”"
+    else->value
+   }
+   if(item.text.toString()!=label){item.text=label;item.requestLayout()}
+   item.contentDescription=when{
+    add->"Добавить в словарь"
+    isUndo->"Вернуть «$value»"
+    else->value
+   }
+   item.isLongClickable=i==0 && candidateCanSave
+   item.setTextColor(when{
+    typo->if(ime.dark())0xFFFF8882.toInt() else 0xFFAD2C28.toInt()
+    isUndo||add->accent
+    else->ink
+   })
+   item.paintFlags=if(typo)item.paintFlags or Paint.UNDERLINE_TEXT_FLAG else item.paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
+   val style=when{highlighted->1;add->2;isUndo->3;else->0}
+   if(item.tag!=style){
+    item.tag=style
+    item.typeface=if(highlighted)emphasizedCandidateFont else regularCandidateFont
+    val mask=shape(Color.WHITE,10f)
+    val fill=shape(if(highlighted)candidateSurface else Color.TRANSPARENT,10f)
+    val pressed=android.content.res.ColorStateList.valueOf(if(ime.dark())0x22FFFFFF else 0x16000000)
+    item.background=android.graphics.drawable.InsetDrawable(android.graphics.drawable.RippleDrawable(pressed,fill,mask),
+      dp(4f).toInt(),dp(4f).toInt(),dp(4f).toInt(),dp(4f).toInt())
+    item.setPadding(dp(6f).toInt(),0,dp(6f).toInt(),0)
+   }
+   if(Build.VERSION.SDK_INT>=30)item.stateDescription=when{
+    highlighted->"Заменить по пробелу"
+    typo && candidateCanSave->"Сохранить написание. Удерживайте, чтобы добавить в словарь"
+    typo->"Возможная опечатка"
+    i==0 && original->"Оставить как набрано"
+    else->null
+   }
+   if(i<count-1)candidateRow.getChildAt(i*2+1).alpha=if(automatic!=null && candidateValues.getOrNull(1)==automatic).2f else 1f
+  }
+ }
+ fun languageMenu(){val menu=PopupMenu(ContextThemeWrapper(context,if(ime.dark())android.R.style.Theme_Material else android.R.style.Theme_Material_Light),this);listOf("Русский","English","Эмодзи","Для левой руки","По центру","Для правой руки","Другая клавиатура…","Настройки").forEach{menu.menu.add(it)}
+  menu.setOnMenuItemClickListener{when(it.title.toString()){
+   "Русский"->{ime.lang="ru";ime.layer=0;ime.prefs.edit().putString("language","ru").apply();showKeys()}
+   "English"->{ime.lang="en";ime.layer=0;ime.prefs.edit().putString("language","en").apply();showKeys()}
+   "Эмодзи"->showEmoji()
+   "Для левой руки"->{ime.prefs.edit().putString("hand","left").apply();showKeys()}
+   "Для правой руки"->{ime.prefs.edit().putString("hand","right").apply();showKeys()}
+   "По центру"->{ime.prefs.edit().putString("hand","center").apply();showKeys()}
+   "Другая клавиатура…"->(context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showInputMethodPicker()
+   else->ime.openSettings()
+  };true};menu.show() }
+ fun showEmoji(){
+  cancelGesture()
+  removeAllViews()
+  val catalog=EmojiKeywordsCache.get(context)
+  val landscape=resources.configuration.orientation==2
+  val compactHeight=if(landscape)42f else 84f
+  val fullHeight=if(landscape)140f else 186f
+  val showArtwork=ime.prefs.getString("emoji_style","3d")=="3d"
+  val box=LinearLayout(context).apply{orientation=VERTICAL}
+  emojiView=box
+  addView(box,LayoutParams(-1,-2))
+  updateMaterial()
+  val header=LinearLayout(context).apply{gravity=Gravity.CENTER_VERTICAL}
+  box.addView(header,LayoutParams(-1,dp(46f).toInt()))
+  val back=button(if(ime.lang=="ru")"АБВ"else "ABC"){showKeys()}.apply{
+   contentDescription="Вернуться к буквам"
+  }
+  header.addView(back,LayoutParams(dp(54f).toInt(),-1))
+  var query=""
+  var group=if(ime.privateField || ime.prefs.getString("recent","").isNullOrBlank())"Smileys & Emotion"else "recent"
+  var search=false
+  val searchKeyboard=KeysView(this)
+  val searchLabel=button("Поиск эмодзи"){}.apply{
+   textSize=16f
+   gravity=Gravity.CENTER_VERTICAL
+   maxLines=1
+   ellipsize=android.text.TextUtils.TruncateAt.START
+   setPadding(dp(10f).toInt(),0,dp(8f).toInt(),0)
+   background=shape(if(ime.dark())0xFF44444B.toInt()else 0xFFD2D4DB.toInt(),10f)
+   setCompoundDrawablesWithIntrinsicBounds(EmojiSearchIcon(muted,density),null,null,null)
+   compoundDrawablePadding=dp(6f).toInt()
+  }
+  header.addView(searchLabel,LayoutParams(0,dp(34f).toInt(),1f))
+  val language=button("RU/EN"){
+   ime.lang=if(ime.lang=="ru")"en"else "ru"
+   ime.prefs.edit().putString("language",ime.lang).apply()
+   back.text=if(ime.lang=="ru")"АБВ"else "ABC"
+   searchKeyboard.keyLayer=0
+   searchKeyboard.searchShift=0
+   searchKeyboard.invalidateKeys()
+  }.apply{textSize=11f;contentDescription="Переключить язык поиска"}
+  header.addView(language,LayoutParams(dp(48f).toInt(),-1))
+  val erase=button("⌫"){}
+  header.addView(erase,LayoutParams(dp(46f).toInt(),-1))
+  val grid=GridView(context).apply{
+   numColumns=if(landscape)15 else 9
+   verticalSpacing=dp(3f).toInt()
+   horizontalSpacing=dp(1f).toInt()
+   isVerticalScrollBarEnabled=false
+   clipToPadding=false
+   setPadding(dp(5f).toInt(),0,dp(5f).toInt(),0)
+  }
+  val sectionLabel=TextView(context).apply{
+   textSize=11f;letterSpacing=.06f;setTextColor(muted);maxLines=1
+   setPadding(dp(12f).toInt(),dp(4f).toInt(),0,0)
+   accessibilityLiveRegion=ACCESSIBILITY_LIVE_REGION_POLITE
+  }
+  box.addView(sectionLabel,LayoutParams(-1,dp(24f).toInt()))
+  box.addView(grid,LayoutParams(-1,dp(fullHeight).toInt()))
+  var shown=emptyList<EmojiItem>()
+  fun chosen(item:EmojiItem)=if(group=="recent" && query.isBlank())item.emoji
+   else ime.prefs.getString("tone_${item.base}",item.emoji)?:item.emoji
+  val adapter=object:BaseAdapter(){
+   override fun getCount()=shown.size
+   override fun getItem(p:Int)=shown[p]
+   override fun getItemId(p:Int)=p.toLong()
+   override fun getView(p:Int,old:View?,parent:ViewGroup?):View{
+    val v=(old as? EmojiCell)?:EmojiCell(context,emojiTypeface,showArtwork)
+    val h=dp(if(search)if(landscape)40f else 39f else 43f).toInt()
+    if(v.layoutParams?.height!=h)v.layoutParams=AbsListView.LayoutParams(-1,h)
+    val item=shown[p]
+    val value=chosen(item)
+    v.bind(value,catalog.byEmoji[value]?.name?:item.name)
+    return v
+   }
+  }
+  grid.adapter=adapter
+  val categoryTitles=mapOf("recent" to "Недавние","Smileys & Emotion" to "Смайлики и эмоции","People & Body" to "Люди и жесты","Animals & Nature" to "Животные и природа","Food & Drink" to "Еда и напитки","Travel & Places" to "Путешествия","Activities" to "Занятия","Objects" to "Предметы","Symbols" to "Символы","Flags" to "Флаги")
+  val categoryButtons=ArrayList<EmojiCategoryView>()
+  fun filter(){
+   shown=when{
+    query.isNotBlank()->catalog.search(query)
+    group=="recent" && ime.privateField->emptyList()
+    group=="recent"->ime.prefs.getString("recent","").orEmpty().split(',').mapNotNull{catalog.byEmoji[it]}
+    else->catalog.all.filter{it.group==group && it.emoji==it.base}
+   }
+   adapter.notifyDataSetChanged()
+   grid.setSelection(0)
+   searchLabel.text=query.ifEmpty{"Поиск эмодзи"}
+   searchLabel.setTextColor(if(query.isEmpty())muted else ink)
+   searchLabel.contentDescription=if(query.isEmpty())"Поиск эмодзи" else "Поиск эмодзи, $query"
+   searchLabel.isSelected=search
+   sectionLabel.text=when{
+    shown.isEmpty() && query.isNotBlank()->"НИЧЕГО НЕ НАЙДЕНО"
+    shown.isEmpty() && ime.privateField->"ЗАЩИЩЁННЫЙ ВВОД"
+    shown.isEmpty()->"ПОКА НЕТ НЕДАВНИХ"
+    query.isNotBlank()->"РЕЗУЛЬТАТЫ ПОИСКА"
+    else->categoryTitles[group]?.uppercase(Locale.ROOT)
+   }
+   erase.contentDescription=if(search || query.isNotEmpty())"Стереть в поиске" else "Удалить последний символ"
+   erase.isEnabled=!search || query.isNotEmpty()
+   erase.alpha=if(erase.isEnabled)1f else .38f
+   categoryButtons.forEach{it.isSelected=query.isBlank() && it.kind==group}
+  }
+  fun setSearch(open:Boolean){
+   search=open
+   searchKeyboard.visibility=if(search)VISIBLE else GONE
+   grid.layoutParams.height=dp(if(search)compactHeight else fullHeight).toInt()
+   grid.requestLayout()
+   if(!search){searchKeyboard.keyLayer=0;searchKeyboard.searchShift=0}
+   searchKeyboard.invalidateKeys()
+   filter()
+  }
+  fun eraseQuery(){
+   if(query.isEmpty())return
+   query=query.dropLast(TextUnits.previous(query));filter()
+  }
+  erase.setOnClickListener{ime.haptic();if(search || query.isNotEmpty())eraseQuery() else ime.key(KeyboardModel.DELETE)}
+  erase.setOnLongClickListener{
+   if(query.isEmpty())false else {query="";ime.haptic();filter();true}
+  }
+  grid.setOnItemClickListener{_,_,p,_->
+   val item=shown.getOrNull(p)?:return@setOnItemClickListener
+   ime.haptic();ime.insertEmoji(chosen(item))
+  }
+  grid.setOnItemLongClickListener{_,view,p,_->
+   val item=shown.getOrNull(p)?:return@setOnItemLongClickListener false
+   val variants=catalog.all.filter{it.base==item.base}
+   if(variants.size<=1)return@setOnItemLongClickListener false
+   val pop=PopupWindow(context)
+   val row=LinearLayout(context).apply{
+    setPadding(dp(4f).toInt(),dp(4f).toInt(),dp(4f).toInt(),dp(4f).toInt());background=shape(keyColor)
+   }
+   variants.take(6).forEach{v->
+    row.addView(EmojiCell(context,emojiTypeface,showArtwork).apply{
+     bind(v.emoji,v.name);isClickable=true
+     setOnClickListener{
+      ime.insertEmoji(v.emoji)
+      if(!ime.privateField)ime.prefs.edit().putString("tone_${item.base}",v.emoji).apply()
+      adapter.notifyDataSetChanged()
+      pop.dismiss()
+     }
+    },LayoutParams(dp(48f).toInt(),dp(48f).toInt()))
+   }
+   pop.contentView=row;pop.width=-2;pop.height=-2;pop.isOutsideTouchable=true;pop.isFocusable=true
+   pop.setBackgroundDrawable(shape(keyColor));pop.elevation=dp(8f)
+   pop.showAsDropDown(view,0,-dp(96f).toInt())
+   true
+  }
+  val cats=LinearLayout(context)
+  box.addView(cats,LayoutParams(-1,dp(42f).toInt()))
+  categoryTitles.forEach{(kind,title)->
+   val category=EmojiCategoryView(context,kind,title,ime.dark()).apply{
+    setOnClickListener{group=kind;query="";setSearch(false)}
+   }
+   categoryButtons.add(category)
+   cats.addView(category,LayoutParams(0,-1,1f))
+  }
+  searchKeyboard.customKey={v->
+   when(v){
+    KeyboardModel.DELETE->eraseQuery()
+    KeyboardModel.SPACE->{if(query.isNotEmpty() && !query.endsWith(' ') && query.length<64){query+=" ";filter()}}
+    KeyboardModel.LAYER->{searchKeyboard.keyLayer=if(searchKeyboard.keyLayer==0)1 else 0;searchKeyboard.invalidateKeys()}
+    KeyboardModel.SYMBOL->{searchKeyboard.keyLayer=if(searchKeyboard.keyLayer==1)2 else 1;searchKeyboard.invalidateKeys()}
+    KeyboardModel.SHIFT->{searchKeyboard.searchShift=if(searchKeyboard.searchShift==0)1 else 0;searchKeyboard.invalidateKeys()}
+    KeyboardModel.ENTER,KeyboardModel.EMOJI->setSearch(false)
+    else->{
+     if(query.length+v.length<=64){query+=v;filter()}
+     if(searchKeyboard.searchShift==1){searchKeyboard.searchShift=0;searchKeyboard.invalidateKeys()}
+    }
+   }
+  }
+  box.addView(searchKeyboard,LayoutParams(-1,dp(if(landscape)150f else 196f).toInt()))
+  searchKeyboard.visibility=GONE
+  searchLabel.setOnClickListener{setSearch(!search)}
+  filter()
+ }
+}
+
+class KeysView(val panel:KeyboardPanel):View(panel.context){
+ val ime=panel.ime;val d=resources.displayMetrics.density;val paint=Paint(3);val scratch=RectF();val iconPath=Path();val touchHandler=Handler(Looper.getMainLooper());var customKey:((String)->Unit)?=null
+ private var searchLayer=0
+ var searchShift=0
+ var keyLayer:Int
+  get()=if(customKey==null)ime.layer else searchLayer
+  set(value){if(customKey==null)ime.layer=value else searchLayer=value}
+ private val keyShift get()=if(customKey==null)ime.shift else searchShift
+ private fun keyEnter()=if(customKey==null)ime.enterLabel()else "Готово"
+ private fun switchLayer(value:Int){keyLayer=value;if(customKey==null)ime.refresh()else invalidateKeys()}
+ data class Hit(val key:KeyboardModel.Key,val rect:RectF)
+ val hits=ArrayList<Hit>();var pressed:Hit?=null;var startX=0f;var startY=0f;var touchX=0f;var touchY=0f;var pointer=-1
+ private data class LayoutState(val width:Int,val height:Int,val language:String,val layer:Int,val shift:Int,val input:InputLayout,val enter:String,val custom:Boolean)
+ private var layoutState:LayoutState?=null
+ private val hitDetector=KeyHitDetector<Hit>()
+ private data class ReleaseFeedback(val rect:RectF,val started:Long)
+ private val releaseFeedback=ArrayList<ReleaseFeedback>(8)
+ private fun releaseFeedback(hit:Hit?){if(hit==null||!android.animation.ValueAnimator.areAnimatorsEnabled())return;releaseFeedback.removeAll{it.rect==hit.rect};if(releaseFeedback.size>=8)releaseFeedback.removeAt(0);releaseFeedback.add(ReleaseFeedback(hit.rect,SystemClock.uptimeMillis()));postInvalidateOnAnimation()}
+ private data class ExtraTap(var hit:Hit?,val upper:Boolean,val layer:Int,val lang:String)
+ private val extraTaps=LinkedHashMap<Int,ExtraTap>()
+ private var downKey:String?=null
+ private var primaryCommitted=false
+ private var modifierUsed=false
+ private var shortcutLayer=false
+ private var temporaryLayer:Int?=null
+ private var trackProgress=0f
+ private var trackAnimation:android.animation.ValueAnimator?=null
+ private val strokePath=Path()
+ private val keyShadow=Paint(Paint.ANTI_ALIAS_FLAG)
+ private val popupOutline=Paint(Paint.ANTI_ALIAS_FLAG).apply{style=Paint.Style.STROKE;strokeWidth=.7f*d}
+ var track=false;var anchor:Int?=null;var alternatives=emptyList<String>();var altIndex=0;var repeated=false;var swiping=false;val trace=ArrayList<Char>();val points=ArrayList<PointF>();var lastMoveX=0f;var lastMoveY=0f
+ private val hold=Runnable{val h=pressed?:return@Runnable
+  if(h.key.value==KeyboardModel.SPACE&&customKey==null){track=true;animateTrack(1f);panel.trackpadActive=true;lastMoveX=touchX;lastMoveY=touchY;ime.currentInputConnection?.finishComposingText();ime.haptic();invalidate()}
+  else if(h.key.value==KeyboardModel.DELETE){repeated=true;emit(KeyboardModel.DELETE);touchHandler.postDelayed(repeatDelete,55)}
+  else if(h.key.value==KeyboardModel.EMOJI && customKey==null){panel.languageMenu();cancel()}
+  else {val a=if(customKey!=null)KeyboardModel.alternatives(h.key.value)else ime.inputLayout.alternatives(h.key.value);if(a.size>1){alternatives=a;altIndex=0;ime.haptic();invalidate()}}
+ }
+ private val repeatDelete=object:Runnable{override fun run(){if(pressed?.key?.value==KeyboardModel.DELETE){emit(KeyboardModel.DELETE);touchHandler.postDelayed(this,55)}}}
+ init{paint.typeface=Typeface.create("sans-serif",Typeface.NORMAL);isFocusable=true;importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_YES;setLayerType(LAYER_TYPE_HARDWARE,null)}
+ fun emit(v:String){(customKey?:ime::key)(v)}
+ fun invalidateKeys(){val previous=layoutState;build();postInvalidateOnAnimation();if(previous!=layoutState)sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)}
+ fun build(){if(width==0||height==0){hits.clear();hitDetector.update(emptyList());layoutState=null;return};val state=LayoutState(width,height,ime.lang,keyLayer,keyShift,ime.inputLayout,keyEnter(),customKey!=null);if(state==layoutState&&hits.isNotEmpty())return;layoutState=state;hits.clear();val rows=if(customKey!=null||ime.inputLayout.kind==InputKind.TEXT)KeyboardModel.rows(ime.lang,keyLayer,keyShift,keyEnter())else ime.inputLayout.rows();val pitch=height/4f;val margin=3*d
+  rows.forEachIndexed{row,keys->val pad=if(row==1&&keyLayer==0&&ime.lang=="en"&&(customKey!=null||ime.inputLayout.kind==InputKind.TEXT))width*0.05f else 0f;val total=keys.sumOf{it.weight.toDouble()}.toFloat();val unit=(width-2*pad)/total;var left=pad
+   for(k in keys){val w=unit*k.weight;hits.add(Hit(k,RectF(left+margin,row*pitch+5*d,left+w-margin,(row+1)*pitch-5*d)));left+=w}}
+  hitDetector.update(hits.map{KeyHitDetector.Target(it,it.rect.centerX(),it.rect.top,it.rect.bottom)})
+ }
+ override fun onSizeChanged(w:Int,h:Int,ow:Int,oh:Int){build()}
+ fun nearest(px:Float,py:Float):Hit?=hitDetector.nearest(px,py,width.toFloat(),height.toFloat(),d)
+ override fun onDraw(c:Canvas){super.onDraw(c);if(hits.isEmpty())build()
+  val now=SystemClock.uptimeMillis();var feedbackIndex=releaseFeedback.lastIndex;while(feedbackIndex>=0){if(now-releaseFeedback[feedbackIndex].started>=90)releaseFeedback.removeAt(feedbackIndex);feedbackIndex--}
+  if(!android.animation.ValueAnimator.areAnimatorsEnabled())releaseFeedback.clear()
+  val dark=ime.dark()
+  val ink=panel.ink
+  val surface=panel.keyColor
+  val actionSurface=panel.actionColor
+  keyShadow.color=if(dark)0x54000000 else 0x45545A68
+  val selected=if(dark)0xFF83848D.toInt()else 0xFFD4D7DF.toInt()
+  val fadeLayer=if(trackProgress>0f)c.saveLayerAlpha(0f,0f,width.toFloat(),height.toFloat(),((1f-trackProgress)*255).toInt())else -1
+  for(h in hits){val r=h.rect;val action=h.key.value.length>1;val active=h==pressed||extraTaps.values.any{it.hit?.rect==h.rect};var feedback=if(active)1f else 0f;if(!active)for(release in releaseFeedback)if(release.rect==r){val remaining=(1f-(now-release.started)/90f).coerceIn(0f,1f);feedback=remaining*remaining;break}
+   val emphasized=h.key.value==KeyboardModel.ENTER && h.key.label!="↵"
+   val base=when{emphasized->if(dark)0xFF0A74E7.toInt()else 0xFF006ADF.toInt();action&&h.key.value!=KeyboardModel.SPACE->actionSurface;else->surface}
+   paint.color=if(feedback>0f)Color.rgb((Color.red(base)+(Color.red(selected)-Color.red(base))*feedback).toInt(),(Color.green(base)+(Color.green(selected)-Color.green(base))*feedback).toInt(),(Color.blue(base)+(Color.blue(selected)-Color.blue(base))*feedback).toInt())else base
+   val feedbackSave=if(feedback>0f)c.save()else -1;if(feedbackSave>=0)c.translate(0f,.65f*d*feedback)
+   if(h.key.value==KeyboardModel.SHIFT&&keyShift>0)paint.color=Color.WHITE
+   val radius=min(8.5f*d,r.width()*.3f)
+   c.drawRoundRect(r.left,r.top+d,r.right,r.bottom+(.9f-.6f*feedback)*d,radius,radius,keyShadow)
+   c.drawRoundRect(r,radius,radius,paint)
+   paint.color=when{h.key.value==KeyboardModel.SHIFT&&keyShift>0->Color.BLACK;emphasized->Color.WHITE;else->ink}
+   paint.textSize=(if(action)if(h.key.value==KeyboardModel.SPACE||emphasized)16f else 18f else 24f)*d
+   paint.textAlign=Paint.Align.CENTER
+   if((h.key.value==KeyboardModel.SHIFT||h.key.value==KeyboardModel.DELETE||h.key.value==KeyboardModel.ENTER||h.key.value==KeyboardModel.EMOJI) && (h.key.value!=KeyboardModel.ENTER||h.key.label=="↵")){
+    val cx=r.centerX();val cy=r.centerY();paint.style=Paint.Style.STROKE;paint.strokeWidth=1.65f*d;paint.strokeJoin=Paint.Join.ROUND;paint.strokeCap=Paint.Cap.ROUND
+    when(h.key.value){
+     KeyboardModel.SHIFT->{val path=iconPath;path.rewind();path.moveTo(cx-9*d,cy);path.lineTo(cx,cy-9*d);path.lineTo(cx+9*d,cy);path.lineTo(cx+4*d,cy);path.lineTo(cx+4*d,cy+8*d);path.lineTo(cx-4*d,cy+8*d);path.lineTo(cx-4*d,cy);path.close();if(keyShift>0)paint.style=Paint.Style.FILL_AND_STROKE;c.drawPath(path,paint)}
+     KeyboardModel.DELETE->{val path=iconPath;path.rewind();path.moveTo(cx-10*d,cy);path.lineTo(cx-4*d,cy-7*d);path.lineTo(cx+10*d,cy-7*d);path.lineTo(cx+10*d,cy+7*d);path.lineTo(cx-4*d,cy+7*d);path.close();c.drawPath(path,paint);c.drawLine(cx,cy-3*d,cx+6*d,cy+3*d,paint);c.drawLine(cx+6*d,cy-3*d,cx,cy+3*d,paint)}
+     KeyboardModel.ENTER->{val path=iconPath;path.rewind();path.moveTo(cx+8*d,cy-6*d);path.lineTo(cx+8*d,cy+2*d);path.lineTo(cx-8*d,cy+2*d);path.lineTo(cx-3*d,cy-3*d);path.moveTo(cx-8*d,cy+2*d);path.lineTo(cx-3*d,cy+7*d);c.drawPath(path,paint)}
+     KeyboardModel.EMOJI->{c.drawCircle(cx,cy,9*d,paint);c.drawArc(cx-5*d,cy-4*d,cx+5*d,cy+5*d,15f,150f,false,paint);c.drawPoint(cx-3*d,cy-3*d,paint);c.drawPoint(cx+3*d,cy-3*d,paint)}
+    };paint.style=Paint.Style.FILL
+   }else {
+    val maxWidth=max(1f,r.width()-4*d)
+    val natural=paint.measureText(h.key.label)
+    if(natural>maxWidth)paint.textSize*=maxWidth/natural
+    c.drawText(h.key.label,r.centerX(),r.centerY()-(paint.ascent()+paint.descent())/2,paint)
+   }
+   if(h.key.value==KeyboardModel.SHIFT&&keyShift==2)c.drawRect(r.centerX()-7*d,r.bottom-9*d,r.centerX()+7*d,r.bottom-7*d,paint)
+   if(feedbackSave>=0)c.restoreToCount(feedbackSave)
+  }
+  if(releaseFeedback.isNotEmpty())postInvalidateOnAnimation()
+  if(fadeLayer>=0)c.restoreToCount(fadeLayer)
+  if(swiping&&points.size>1){paint.color=panel.accent;paint.alpha=110;paint.strokeWidth=4*d;paint.strokeCap=Paint.Cap.ROUND;paint.style=Paint.Style.STROKE;strokePath.rewind();strokePath.moveTo(points[0].x,points[0].y);for(i in 1 until points.size){val a=points[i-1];val b=points[i];strokePath.quadTo(a.x,a.y,(a.x+b.x)/2,(a.y+b.y)/2)};strokePath.lineTo(points.last().x,points.last().y);c.drawPath(strokePath,paint);paint.alpha=255;paint.style=Paint.Style.FILL}
+  val h=if(track)null else pressed
+  if(alternatives.isNotEmpty()&&h!=null){val cell=34*d;val w=cell*alternatives.size;val left=(h.rect.centerX()-cell/2).coerceIn(0f,max(0f,width-w));val top=max(0f,h.rect.top-52*d);val r=scratch.apply{set(left,top,min(width.toFloat(),left+w),top+48*d)};paint.color=panel.keyColor;c.drawRoundRect(r,10*d,10*d,paint)
+   for((i,s)in alternatives.withIndex()){if(i==altIndex){paint.color=panel.accent;c.drawRoundRect(left+i*cell,top,left+(i+1)*cell,top+48*d,6*d,6*d,paint)};paint.color=if(i==altIndex)if(ime.dark())Color.BLACK else Color.WHITE else panel.ink;paint.textSize=22*d;paint.textAlign=Paint.Align.CENTER;c.drawText(s,left+(i+.5f)*cell,top+31*d,paint)}
+  }else if(h!=null&&h.key.value.length==1&&!swiping&&!ime.privateField&&ime.prefs.getBoolean("popup",true)){
+   val r=h.rect
+   val center=r.centerX().coerceIn(26*d,max(26*d,width-26*d))
+   val top=max(0f,r.top-46*d)
+   val bubble=scratch.apply{set(center-24*d,top,center+24*d,top+49*d)}
+   c.drawRoundRect(bubble.left,bubble.top+1.6f*d,bubble.right,bubble.bottom+1.6f*d,12*d,12*d,keyShadow)
+   paint.color=if(dark)0xFF64656C.toInt()else surface
+   c.drawRoundRect(bubble,12*d,12*d,paint)
+   popupOutline.color=if(dark)0x3CFFFFFF else 0x3642495C
+   c.drawRoundRect(bubble,12*d,12*d,popupOutline)
+   paint.color=ink;paint.textSize=31*d;paint.textAlign=Paint.Align.CENTER
+   c.drawText(h.key.label,center,bubble.centerY()-(paint.ascent()+paint.descent())/2,paint)
+  }
+ }
+ fun gestureLayout():GestureLayout {
+  val letters=hits.filter{it.key.value.length==1&&it.key.value[0].isLetter()}
+  return GestureLayout(letters.associate{it.key.value.lowercase()[0] to GesturePoint(it.rect.centerX(),it.rect.centerY())},if(letters.isEmpty())36*d else letters.map{it.rect.width()+6*d}.average().toFloat())
+ }
+ private fun animateTrack(target:Float){
+  trackAnimation?.cancel()
+  if(kotlin.math.abs(trackProgress-target)<.001f){trackProgress=target;return}
+  if(!android.animation.ValueAnimator.areAnimatorsEnabled()){trackProgress=target;invalidate();return}
+  trackAnimation=android.animation.ValueAnimator.ofFloat(trackProgress,target).apply{duration=110;interpolator=android.view.animation.DecelerateInterpolator();addUpdateListener{trackProgress=it.animatedValue as Float;invalidate()};start()}
+ }
+ private fun addSample(px:Float,py:Float){
+  if(points.lastOrNull()?.let{hypot(px-it.x,py-it.y)<d}==true)return
+  points.add(PointF(px,py));val h=nearest(px,py)
+  if(h?.key?.value?.let{it.length==1&&it[0].isLetter()}==true){val ch=h.key.value.lowercase()[0];if(trace.lastOrNull()!=ch)trace.add(ch)}
+  if(points.size>512){for(i in points.lastIndex-1 downTo 1 step 2)points.removeAt(i)}
+ }
+ private fun emitHit(h:Hit,upper:Boolean=false){emit(if(h.key.value.length==1&&keyLayer==0&&(upper||keyShift>0))h.key.value.uppercase()else h.key.value)}
+ private fun hasSwipePath()=swiping&&trace.size>1&&points.any{hypot(it.x-startX,it.y-startY)>24*d}
+ private fun finishPrimary(px:Float,py:Float){
+  releaseFeedback(pressed)
+  touchHandler.removeCallbacks(hold);touchHandler.removeCallbacks(repeatDelete);touchX=px;touchY=py
+  if(!primaryCommitted&&!modifierUsed&&!track&&!repeated){
+   if(temporaryLayer!=null){if(shortcutLayer)nearest(px,py)?.takeIf{it.key.value.length==1}?.let{emitHit(it)}}
+   else if(hasSwipePath()){addSample(px,py);ime.swipe(trace.toList(),points.map{GesturePoint(it.x,it.y)},gestureLayout())}
+   else if(alternatives.isNotEmpty())emit(alternatives[altIndex])
+   else if(py in 0f..height.toFloat()&&px in 0f..width.toFloat())pressed?.let{emitHit(it,downKey==KeyboardModel.SHIFT&&it.key.value.length==1)}
+  }
+  if(temporaryLayer!=null&&shortcutLayer){switchLayer(temporaryLayer!!)}
+  if(track){track=false;panel.trackpadActive=false;animateTrack(0f)}
+  temporaryLayer=null;pressed=null;pointer=-1;downKey=null;swiping=false;trace.clear();points.clear();alternatives=emptyList();invalidate();performClick()
+ }
+ private fun finishExtra(id:Int,px:Float,py:Float){val tap=extraTaps.remove(id)?:return;val h=if(px<0||px>width||py<0||py>height)null else if(tap.layer==keyLayer&&tap.lang==ime.lang)nearest(px,py)else tap.hit;if(h!=null){releaseFeedback(h);emitHit(h,tap.upper)};invalidate();performClick()}
+ override fun onTouchEvent(e:MotionEvent):Boolean{
+  when(e.actionMasked){
+   MotionEvent.ACTION_DOWN->{
+    cancel();pointer=e.getPointerId(0);startX=e.x;startY=e.y;touchX=e.x;touchY=e.y;pressed=nearest(touchX,touchY);downKey=pressed?.key?.value;lastMoveX=touchX;lastMoveY=touchY
+    pressed?.let{h->ime.haptic();if(ime.prefs.getBoolean("sound",false))playSoundEffect(SoundEffectConstants.CLICK)
+     if(h.key.value==KeyboardModel.LAYER&&keyLayer==0){temporaryLayer=0;emit(KeyboardModel.LAYER)}
+     else touchHandler.postDelayed(hold,if(h.key.value==KeyboardModel.DELETE)380 else ViewConfiguration.getLongPressTimeout().toLong())
+     if(h.key.value.length==1)addSample(touchX,touchY)
+    };invalidate();return true
+   }
+   MotionEvent.ACTION_POINTER_DOWN->{
+    if(track){anchor=ime.selectedEnd;invalidate();return true}
+    val i=e.actionIndex;val id=e.getPointerId(i);val upper=downKey==KeyboardModel.SHIFT&&!primaryCommitted
+    if(upper)modifierUsed=true
+    else if(temporaryLayer!=null)shortcutLayer=true
+    else if(hasSwipePath()){finishPrimary(touchX,touchY)}
+    else if(!primaryCommitted&&pressed!=null&&(!swiping||trace.size<2||hypot(touchX-startX,touchY-startY)<=24*d)){
+     pressed?.let{emitHit(it)};primaryCommitted=true;swiping=false;points.clear();trace.clear();touchHandler.removeCallbacks(hold);touchHandler.removeCallbacks(repeatDelete)
+    }
+    extraTaps[id]=ExtraTap(nearest(e.getX(i),e.getY(i)),upper,keyLayer,ime.lang);ime.haptic();invalidate();return true
+   }
+   MotionEvent.ACTION_MOVE->{
+    for((id,tap)in extraTaps){val i=e.findPointerIndex(id);if(i>=0&&tap.layer==keyLayer&&tap.lang==ime.lang)tap.hit=nearest(e.getX(i),e.getY(i))}
+    val i=e.findPointerIndex(pointer);if(i<0){invalidate();return true};touchX=e.getX(i);touchY=e.getY(i)
+    if(track){val dx=((touchX-lastMoveX)/(11*d)).toInt();val dy=if(anchor==null)((touchY-lastMoveY)/(36*d)).toInt()else 0;if(dx!=0||dy!=0){ime.moveCursor(dx.coerceIn(-12,12),dy,anchor);lastMoveX+=dx*11*d;if(dy!=0)lastMoveY=touchY};return true}
+    if(primaryCommitted||modifierUsed){invalidate();return true}
+    if(alternatives.isNotEmpty()){val cell=34*d;val left=(pressed!!.rect.centerX()-cell/2).coerceIn(0f,max(0f,width-cell*alternatives.size));altIndex=((touchX-left)/cell).toInt().coerceIn(0,alternatives.lastIndex);invalidate();return true}
+    if(hypot(touchX-startX,touchY-startY)>14*d){
+     touchHandler.removeCallbacks(hold)
+     when{
+      temporaryLayer!=null->{shortcutLayer=true;pressed=nearest(touchX,touchY)}
+      downKey==KeyboardModel.SHIFT->{pressed=nearest(touchX,touchY)?.takeIf{it.key.value.length==1}}
+      keyLayer==0&&downKey?.let{it.length==1&&it[0].isLetter()}==true&&customKey==null&&!ime.privateField&&extraTaps.isEmpty()->{
+       swiping=true;for(h in 0 until e.historySize)addSample(e.getHistoricalX(i,h),e.getHistoricalY(i,h));addSample(touchX,touchY)
+      }
+      else->pressed=nearest(touchX,touchY)
+     }
+    };invalidate();return true
+   }
+   MotionEvent.ACTION_POINTER_UP->{val i=e.actionIndex;val id=e.getPointerId(i);if(id==pointer){if(track){cancel();return true};finishPrimary(e.getX(i),e.getY(i))}else finishExtra(id,e.getX(i),e.getY(i));return true}
+   MotionEvent.ACTION_UP->{val id=e.getPointerId(0);if(id==pointer)finishPrimary(e.x,e.y)else finishExtra(id,e.x,e.y);cancel();return true}
+   MotionEvent.ACTION_CANCEL->{temporaryLayer?.let{switchLayer(it)};cancel();return true}
+  };return true
+ }
+ fun cancel(){touchHandler.removeCallbacks(hold);touchHandler.removeCallbacks(repeatDelete);pressed=null;repeated=false;track=false;panel.trackpadActive=false;animateTrack(0f);anchor=null;alternatives=emptyList();trace.clear();points.clear();swiping=false;pointer=-1;extraTaps.clear();downKey=null;primaryCommitted=false;modifierUsed=false;shortcutLayer=false;temporaryLayer=null;invalidate()}
+ override fun performClick():Boolean{super.performClick();return true}
+ override fun onDetachedFromWindow(){cancel();trackAnimation?.cancel();super.onDetachedFromWindow()}
+ private var hover=-1
+ override fun dispatchHoverEvent(event:MotionEvent):Boolean {val am=context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)as AccessibilityManager;if(am.isTouchExplorationEnabled){val h=nearest(event.x,event.y);val id=hits.indexOf(h);if(event.actionMasked==MotionEvent.ACTION_HOVER_EXIT){hover=-1}else if(id!=hover&&id>=0){hover=id;val ae=AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_HOVER_ENTER);ae.setSource(this,id);ae.className="android.widget.Button";ae.packageName=context.packageName;ae.text.add(h!!.key.label);parent.requestSendAccessibilityEvent(this,ae)};return true};return super.dispatchHoverEvent(event)}
+ override fun getAccessibilityNodeProvider():AccessibilityNodeProvider=object:AccessibilityNodeProvider(){
+  override fun createAccessibilityNodeInfo(id:Int):AccessibilityNodeInfo {if(id==View.NO_ID){val info=AccessibilityNodeInfo.obtain(this@KeysView);onInitializeAccessibilityNodeInfo(info);for(i in hits.indices)info.addChild(this@KeysView,i);return info};val h=hits.getOrNull(id)?:return AccessibilityNodeInfo.obtain();val info=AccessibilityNodeInfo.obtain();info.packageName=context.packageName;info.className="android.widget.Button";info.text=h.key.label;info.contentDescription=when(h.key.value){"delete"->"Удалить";"shift"->"Регистр";"space"->"Пробел";"emoji"->"Эмодзи";else->h.key.label};info.setSource(this@KeysView,id);info.setParent(this@KeysView);val rect=Rect();h.rect.roundOut(rect);info.setBoundsInParent(rect);val loc=IntArray(2);getLocationOnScreen(loc);rect.offset(loc[0],loc[1]);info.setBoundsInScreen(rect);info.isVisibleToUser=true;info.isEnabled=true;info.isClickable=true;info.isFocusable=true;info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);return info}
+  override fun performAction(id:Int,action:Int,args:Bundle?):Boolean{val h=hits.getOrNull(id)?:return false;return when(action){AccessibilityNodeInfo.ACTION_CLICK->{emit(h.key.value);true};AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS->{val ev=AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);ev.setSource(this@KeysView,id);parent.requestSendAccessibilityEvent(this@KeysView,ev);true};else->false}}
+ }
+}
+

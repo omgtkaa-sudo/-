@@ -1,0 +1,4 @@
+FrequencyWords data, Hermit Dave; OpenSubtitles 2018 frequency lists.
+https://github.com/hermitdave/FrequencyWords
+Content licensed CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/
+Adaptation: filtered alphabetic word entries; original frequency counts retained. Adapted word lists distributed under CC BY-SA 4.0. No source code from FrequencyWords included.

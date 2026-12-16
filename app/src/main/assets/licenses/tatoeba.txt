@@ -1,0 +1,5 @@
+Tatoeba contributors — CC0 sentence exports only. https://tatoeba.org
+CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/
+https://en.wiki.tatoeba.org/articles/show/cc0-contributions
+Source: per_language/rus/rus_sentences_CC0.tsv.bz2 and eng/eng_sentences_CC0.tsv.bz2 at downloads.tatoeba.org/exports/. Downloaded 2026-10-22.
+Adaptation: normalized/deduplicated training segments, frequency n-gram continuations, pruned contexts. No user input used. Snapshot hashes and preparation rules are included in the source archive.

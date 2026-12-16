@@ -1,0 +1,4 @@
+<input-method xmlns:android="http://schemas.android.com/apk/res/android" android:settingsActivity="ru.omgtka.keyboard.SetupActivity" android:supportsSwitchingToNextInputMethod="true" android:supportsInlineSuggestions="true">
+ <subtype android:imeSubtypeLocale="ru_RU" android:languageTag="ru-RU" android:imeSubtypeMode="keyboard" android:label="@string/lang_ru"/>
+ <subtype android:imeSubtypeLocale="en_US" android:languageTag="en-US" android:isAsciiCapable="true" android:imeSubtypeMode="keyboard" android:label="@string/lang_en"/>
+</input-method>

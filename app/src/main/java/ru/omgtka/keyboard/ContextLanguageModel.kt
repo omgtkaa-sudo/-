@@ -1,0 +1,52 @@
+package ru.omgtka.keyboard
+
+import android.content.Context
+import java.util.Locale
+
+/** Small immutable offline backoff model trained on public CC0 sentences. */
+class ContextLanguageModel(context:Context){
+ data class Prediction(val word:String,val score:Double)
+ private data class Entry(val total:Int,val words:List<Pair<String,Int>>)
+ private val models=HashMap<String,Map<String,Entry>>()
+ init {for(lang in listOf("ru","en")){
+  models[lang]=context.assets.open("context-$lang.tsv").bufferedReader().useLines{lines->lines.associate{line->
+   val columns=line.split('\t');check(columns.size==3)
+   columns[0] to Entry(columns[1].toInt(),columns[2].split(',').map{val split=it.lastIndexOf(':');it.substring(0,split) to it.substring(split+1).toInt()})
+  }}
+ }}
+ fun ranked(before:String,lang:String):List<Prediction>{
+  val words=contextWords(before);val model=models[lang].orEmpty();val scores=HashMap<String,Double>()
+  fun add(key:String,strength:Double){val entry=model[key]?:return;for((word,count)in entry.words)scores[word]=(scores[word]?:0.0)+strength*count/entry.total}
+  if(words.isEmpty())add("<s>",.28)else{
+   add(words.last(),.28)
+   if(words.size>1)add(words.takeLast(2).joinToString(" "),.72)
+   // Gentle authored prior preserves useful greetings without overriding strong two-word context.
+   val prior=if(words.size>1&&model.containsKey(words.takeLast(2).joinToString(" "))).006 else .025
+   NextWords.predict(words.last(),lang).forEachIndexed{i,word->val normalized=normalize(word);scores[normalized]=(scores[normalized]?:0.0)+prior/(i+1)}
+  }
+  return scores.map{Prediction(it.key,it.value)}.sortedWith(compareByDescending<Prediction>{it.score}.thenBy{it.word})
+ }
+ fun predict(before:String,lang:String):List<String> = ranked(before,lang).take(3).map{render(it.word,before,lang)}
+ companion object{
+  private val boundary=Regex("[.!?;\\n]")
+  private val token=Regex("[\\p{L}]+(?:['’][\\p{L}]+)*")
+  fun normalize(word:String)=word.lowercase(Locale.ROOT).replace('’','\'')
+  fun contextWords(before:String):List<String>{val text=before.takeLast(512);val last=boundary.findAll(text).lastOrNull()?.range?.last?:-1;return token.findAll(text.substring(last+1)).map{normalize(it.value)}.toList()}
+  fun render(word:String,before:String,lang:String):String = if(lang=="en"&&word=="i")"I"else if(TextUnits.sentenceStart(before))word.replaceFirstChar{it.titlecase()}else word
+ }
+}
+
+object CorrectionPolicy{
+ /** Do not rewrite identifiers, names, deliberate capitalization, or URL-like tokens. */
+ fun permits(raw:String,before:String):Boolean{
+  if(raw.length !in 3..24||raw.any{it.isUpperCase()})return false
+  if(!raw.all{it.isLetter()||it=='\''||it=='’'})return false
+  val script=raw.filter{it.isLetter()}.map{Character.UnicodeScript.of(it.code)}.toSet()
+  if(script.size!=1)return false
+  return plainToken(before)
+ }
+ fun plainToken(before:String):Boolean{
+  val token=before.takeLastWhile{!it.isWhitespace()}.trimStart('(','[','{','"','“','«')
+  return token.none{it in "@#./\\:_=+-&%~|$"||it.isDigit()||it=='\u0301'}
+ }
+}

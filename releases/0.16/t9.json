@@ -1,0 +1,40 @@
+{
+  "apkSha256": "9af721411420e6676af73d747367ab1e820b1718b38528e5828556131d810553",
+  "bytes": 27714942,
+  "languages": {
+    "ru": {
+      "guards": {
+        "words": 2352972,
+        "states": 184427,
+        "bytes": 3052068,
+        "sha256": "5df1024cbe8ca24572bce8ec323c806c19374ca9d4dc1274a62cb035d7bc5e12"
+      },
+      "targets": {
+        "words": 167582,
+        "states": 128359,
+        "bytes": 1522236,
+        "sha256": "60ad1cd249cb8a89db1034fbf155ef4c396bc4f1a5507e7c6bbdf041746a774c"
+      },
+      "common": 222
+    },
+    "en": {
+      "guards": {
+        "words": 369647,
+        "states": 160215,
+        "bytes": 2140032,
+        "sha256": "49cf3bd03d0aef14172316856b125e7b58adfea42e9587b73f49ed8b7bdc6607"
+      },
+      "targets": {
+        "words": 76582,
+        "states": 98883,
+        "bytes": 986392,
+        "sha256": "b3de16b9af780afc4bb9dd332eb80e73316ec8b7df9a7cf048b9788f74229c08"
+      },
+      "common": 76
+    }
+  },
+  "storeEdition": true,
+  "offlinePolicy": "2982ede578de0016ec916345af9d8d948be62c67873bed721a6f622c54613b69",
+  "privateAssetsAbsent": true,
+  "integrityChecksPassed": true
+}

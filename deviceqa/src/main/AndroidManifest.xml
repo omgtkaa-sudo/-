@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+ <application android:label="Проверка клавиатуры" android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+  <activity android:name=".QaActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
+ </application>
+ <instrumentation android:name=".QaRunner" android:targetPackage="ru.omgtka.keyboard.qa" android:label="Keyboard external editor checks"/>
+</manifest>

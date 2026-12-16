@@ -1,0 +1,8 @@
+# Preserve byte-for-byte copies, including the assets packaged in the signed APK.
+* -text
+*.webp binary
+*.png binary
+*.ttf binary
+*.jar binary
+*.bin binary
+*.apk binary
