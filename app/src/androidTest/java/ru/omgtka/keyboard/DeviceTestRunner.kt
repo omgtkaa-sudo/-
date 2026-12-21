@@ -304,10 +304,131 @@ class DeviceTestRunner:Instrumentation(){
    File(output,"paced-burst.json").writeText(measurements.toString(2))
    sendStatus(0,Bundle().apply{putString("pacedResults",measurements.toString())})
   }
+  case("D48 A doubtful token remains underlined without a guessed replacement"){
+   val word="лвтсчпамтсбичитсььс"
+   val first="Проверка "
+   val original=main{ime.prefs.getBoolean("spellcheck",true)}
+   try{
+    main{ime.prefs.edit().putBoolean("spellcheck",true).commit()}
+    focus(language="ru",value=first+word.dropLast(1))
+    main{
+     activeKeys()
+     // One main-thread transaction forces the no-idle boundary case on slow devices.
+     ime.key(word.last().toString());ime.key("space");ime.key("с")
+    }
+    val expected="$first$word с"
+    expect(expected)
+    fun valid()=main{
+     activeKeys()
+     val field=editor()
+     val text=field.text
+     val spans=text.getSpans(0,text.length,android.text.style.SuggestionSpan::class.java).filter{
+      it.localeObject?.language=="ru" && it.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED!=0
+     }
+     text.toString()==expected && field.selectionStart==expected.length && field.selectionEnd==expected.length &&
+       android.view.inputmethod.BaseInputConnection.getComposingSpanStart(text)<0 &&
+       spans.size==1 && spans.single().suggestions.isEmpty() && text.getSpanStart(spans.single())==first.length &&
+       text.getSpanEnd(spans.single())==first.length+word.length
+    }
+    await("Only the unknown word is underlined with an empty suggestions list"){valid()}
+    SystemClock.sleep(450)
+    check(valid())
+    if(avd)captureSettings(activity,"spelling-after-next-initial")
+    tap("л");tap("о");tap("в");tap("о")
+    expect("$first$word слово")
+    check(main{editor().selectionEnd==editor().length()})
+   }finally{main{ime.prefs.edit().putBoolean("spellcheck",original).commit()}}
+  }
+  case("D49 Manual space before question mark preserves undo and one capital"){
+   focus(language="ru",value="Превет")
+   tap("space");expect("Привет ")
+   tap("layer");tap("?");expect("Привет?")
+   tap("delete");expect("Превет")
+   focus(language="ru",value="Как дела")
+   tap("space");tap("layer");tap("?");tap("space")
+   expect("Как дела? ")
+   expectSentence("Как дела? ","Да")
+  }
+  case("D50 Two rejected palm contacts leave only the intended letter"){
+   if(Build.VERSION.SDK_INT>=33){
+    for(cancelled in 0..1){
+     focus(language="ru",value="сло")
+     main{
+      val view=activeKeys()
+      val values=if(cancelled==0)listOf("space","в")else listOf("в","space")
+      val at=SystemClock.uptimeMillis()
+      fun touch(action:Int,index:Int,ids:List<Int>,flags:Int=0){
+       val properties=ids.map{id->MotionEvent.PointerProperties().also{it.id=id;it.toolType=MotionEvent.TOOL_TYPE_FINGER}}.toTypedArray()
+       val positions=ids.map{id->
+        val r=view.hits.single{it.key.value==values[id]}.rect
+        MotionEvent.PointerCoords().apply{x=r.centerX();y=r.centerY();pressure=1f;size=1f}
+       }.toTypedArray()
+       val e=MotionEvent.obtain(at,SystemClock.uptimeMillis(),action or (index shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+        ids.size,properties,positions,0,0,1f,1f,0,0,InputDevice.SOURCE_TOUCHSCREEN,flags)
+       try{check(view.dispatchTouchEvent(e))}finally{e.recycle()}
+      }
+      touch(MotionEvent.ACTION_DOWN,0,listOf(0))
+      touch(MotionEvent.ACTION_POINTER_DOWN,1,listOf(0,1))
+      touch(MotionEvent.ACTION_POINTER_UP,cancelled,listOf(0,1),MotionEvent.FLAG_CANCELED)
+      touch(MotionEvent.ACTION_UP,0,listOf(1-cancelled))
+     }
+     expect("слов")
+    }
+   }
+  }
+  case("D51 All nine lower letters keep their position around gaps"){
+   focus(language="ru",value="а")
+   val row="ячсмитьбю"
+   main{
+    val v=activeKeys()
+    val d=v.d
+    val rects=row.map{letter->v.hits.single{it.key.value==letter.toString()}.rect}
+    fun stroke(x:Float,y:Float,toX:Float,toY:Float){
+     val down=SystemClock.uptimeMillis()
+     for(action in intArrayOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP)){
+      val start=action==MotionEvent.ACTION_DOWN
+      val event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,if(start)x else toX,if(start)y else toY,0)
+      event.source=InputDevice.SOURCE_TOUCHSCREEN
+      try{check(v.dispatchTouchEvent(event))}finally{event.recycle()}
+     }
+    }
+    for(r in rects)stroke(r.centerX(),r.bottom+6*d,r.centerX(),r.bottom-4*d)
+    for(r in rects)stroke(r.centerX(),r.top-6*d,r.centerX(),r.top+4*d)
+    for(r in rects)stroke(r.left-4*d,r.centerY(),r.left+4*d,r.centerY())
+    for(r in rects.asReversed())stroke(r.right+4*d,r.centerY(),r.right-4*d,r.centerY())
+   }
+   val expected="а"+row.repeat(3)+row.reversed()
+   expect(expected)
+   check(main{editor().selectionEnd==expected.length && ime.shift==0 && !ime.isDecodingGesture})
+  }
+  case("D52 Rolling across two lower letters onto Space stays a single tap"){
+   focus(language="ru",value="ал")
+   main{
+    val v=activeKeys()
+    val i=v.hits.single{it.key.value=="и"}.rect
+    val t=v.hits.single{it.key.value=="т"}.rect
+    val space=v.hits.single{it.key.value==KeyboardModel.SPACE}.rect
+    // Same physical path relative to the actual buttons in any display mode.
+    val d=v.d
+    val down=SystemClock.uptimeMillis()
+    fun send(action:Int,ms:Long,x:Float,y:Float){
+     val event=MotionEvent.obtain(down,down+ms,action,x,y,0)
+     event.source=InputDevice.SOURCE_TOUCHSCREEN
+     try{check(v.dispatchTouchEvent(event))}finally{event.recycle()}
+    }
+    send(MotionEvent.ACTION_DOWN,0,i.centerX(),i.centerY())
+    send(MotionEvent.ACTION_MOVE,30,t.left+2*d,i.centerY()+10*d)
+    send(MotionEvent.ACTION_MOVE,60,t.left+3*d,space.top+2*d)
+    check(!v.swiping)
+    send(MotionEvent.ACTION_UP,72,t.left+3*d,space.top+2*d)
+    check(!ime.isDecodingGesture)
+   }
+   expect("али")
+  }
  }
  private fun snapshotSettings(prefs:SharedPreferences):Map<String,Any?> {
   val keys=listOf("theme","language","recent","hand","spellcheck","autocorrect",
-   "suggestions","haptic","personalWords","layoutCorrection","caps","period","t9Level")
+   "suggestions","haptic","personalWords","layoutCorrection","caps","period","smartSpacing","t9Level")
   val values=prefs.all
   return keys.associateWith{key->values[key].let{if(it is Set<*>)it.toSet() else it}}
  }
@@ -467,9 +588,9 @@ class DeviceTestRunner:Instrumentation(){
    activity=startActivitySync(Intent(targetContext,TestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))as TestActivity
    await("own test activity window after launch"){automation.rootInActiveWindow?.packageName?.toString()==targetContext.packageName&&main{activity.hasWindowFocus()}}
    if(requestedEnableSpelling)main{prefs.edit().putBoolean("spellcheck",true).commit()}
-   val runTyping=selectedCases.isEmpty() || selectedCases.any { id-> (40..47).any{("D"+it).startsWith(id)} }
+   val runTyping=selectedCases.isEmpty() || selectedCases.any { id-> (40..52).any{("D"+it).startsWith(id)} }
    if(runTyping)main{
-    prefs.edit().putBoolean("caps",true).putBoolean("period",true)
+    prefs.edit().putBoolean("caps",true).putBoolean("period",true).putBoolean("smartSpacing",true)
      .putBoolean("autocorrect",true).putBoolean("suggestions",true)
      .putString("t9Level","balanced").commit()
    }
@@ -693,7 +814,13 @@ class DeviceTestRunner:Instrumentation(){
     await("Test settings window"){main{settings.hasWindowFocus()}&&ownWindow()}
     for(theme in listOf("light","dark")){
      main{settings.prefs.edit().putString("theme",theme).apply();settings.render()};waitForIdleSync()
-     check(main{descendants(settings.box).filterIsInstance<IosToggle>().size==11})
+     main{
+      val toggles=descendants(settings.box).filterIsInstance<IosToggle>()
+      val expected=if(Build.VERSION.SDK_INT>=30)12 else 11
+      check(toggles.size==expected){"Expected $expected settings switches, found ${toggles.size}"}
+      val spacing=toggles.single{(it.parent as View).contentDescription=="Умные пробелы"}
+      check(spacing.checked==settings.prefs.getBoolean("smartSpacing",true))
+     }
      captureSettings(settings,"settings-$theme")
     }
     val previous=main{settings.prefs.getBoolean("haptic",true)}

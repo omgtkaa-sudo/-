@@ -128,10 +128,11 @@ class SetupActivity:Activity(){
   group("НАБОР ТЕКСТА"){
    toggle(this,"Автопрописные","caps",true)
    toggle(this,"Быстрая точка","period",true)
+   toggle(this,"Умные пробелы","smartSpacing",true)
    if(Build.VERSION.SDK_INT>=30)toggle(this,"Коды и автозаполнение","inline_autofill",true)
    action(this,"Замена текста",icon="text"){editReplacements()}
   }
-  footer("Двойной пробел ставит точку. Двойное касание Shift включает постоянные заглавные.")
+  footer("Умные пробелы убирают лишний пробел между словами и перед знаками препинания. Быстрая точка срабатывает по двойному пробелу. Двойное касание Shift включает постоянные заглавные.")
   if(Build.VERSION.SDK_INT>=30)footer("Коды подтверждения появляются над клавишами, если их передаёт служба автозаполнения Android.")
   group("ЭМОДЗИ"){
    action(this,"Оформление",if(prefs.getString("emoji_style","3d")=="3d")BuildConfig.ART_LABEL else "Классическое",icon="emoji"){

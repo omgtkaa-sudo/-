@@ -206,6 +206,105 @@ class QaRunner:Instrumentation() {
   val x=if(right)rect.right-inset else rect.left+inset
   tapAt("space edge",x,rect.exactCenterY())
  }
+ private fun rapidWordBoundary() {
+  val word="лвтсчпамтсбичитсььс"
+  val expected="$word с"
+  // Two letters cannot already carry the full error span. Cache key centres
+  // once so accessibility traversal never pauses input at the word boundary.
+  val seed=word.take(2)
+  focus(host.text,seed)
+  await("Lowercase Russian keys ready"){find("с")!=null}
+  val nodes=keyboardNodes().filter{it.isClickable}
+  fun bounds(node:AccessibilityNodeInfo)=Rect().also{node.getBoundsInScreen(it)}
+  val first=bounds(nodes.first{it.contentDescription?.toString()=="й"})
+  val space=bounds(nodes.first{it.contentDescription?.toString()=="Пробел"})
+  val tail=expected.drop(seed.length)
+  val positions=tail.toSet().associateWith{letter->
+   val rect=if(letter==' ')space else bounds(nodes.first{
+    it.contentDescription?.toString()==letter.toString() && bounds(it).top>=first.top
+   })
+   check(!rect.isEmpty){"Empty test key bounds"}
+   rect
+  }
+  expectCursorAtEnd(seed)
+  val starts=LongArray(tail.length)
+  step="Q41 continuous word, space and next initial"
+  for((index,letter) in tail.withIndex()){
+   val key=positions.getValue(letter)
+   val x=key.exactCenterX()
+   val y=key.exactCenterY()
+   for(action in listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP)){
+    checkTouch(x,y)
+    val now=SystemClock.uptimeMillis()
+    if(action==MotionEvent.ACTION_DOWN)starts[index]=now
+    val event=MotionEvent.obtain(starts[index],now,action,x,y,0).apply{source=InputDevice.SOURCE_TOUCHSCREEN}
+    // In particular, never wait for the word or its trailing space to be
+    // underlined before the next letter reaches the keyboard.
+    val last=index==tail.lastIndex && action==MotionEvent.ACTION_UP
+    try{check(ui.injectInputEvent(event,last))}finally{event.recycle()}
+   }
+  }
+  val last=tail.lastIndex
+  actions.put(JSONObject().put("step",step).put("touches",tail.length)
+   .put("letterToSpaceMs",starts[last-1]-starts[last-2])
+   .put("spaceToLetterMs",starts[last]-starts[last-1]))
+  expectCursorAtEnd(expected)
+  fun exactMark()=main{
+   check(host.hasWindowFocus() && field===host.text && field.hasFocus()){"Lost synthetic editor"}
+   val value=field.text
+   val errors=value.getSpans(0,value.length,android.text.style.SuggestionSpan::class.java).filter{
+    it.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED!=0 && it.localeObject?.language!="en"
+   }
+   value.toString()==expected && field.selectionStart==expected.length && field.selectionEnd==expected.length &&
+    BaseInputConnection.getComposingSpanStart(value)<0 && BaseInputConnection.getComposingSpanEnd(value)<0 &&
+    errors.isNotEmpty() && errors.all{
+     it.localeObject?.language=="ru" && value.getSpanStart(it)==0 && value.getSpanEnd(it)==word.length
+    }
+  }
+  await("Only the completed word has a Russian error span, cursor after the next initial"){exactMark()}
+  // Give pending styling callbacks a chance to run only after input is complete.
+  SystemClock.sleep(450)
+  check(exactMark()){"Russian underline, text or cursor changed after the next letter"}
+ }
+ private fun bottomRowStroke(letter:String,below:String,windowId:Int) {
+  step="Q43 bottom row $letter"
+  var key:AccessibilityNodeInfo?=null
+  var lower:AccessibilityNodeInfo?=null
+  await("Visible lower-row letter $letter and $below"){
+   ownHost()
+   key=find(letter)
+   lower=find(below)
+   key!=null && lower!=null
+  }
+  fun bounds(node:AccessibilityNodeInfo):Rect {
+   check(node.windowId==windowId && node.isEnabled){"Test keyboard changed"}
+   return Rect().also{node.getBoundsInScreen(it)}
+  }
+  val upperRect=bounds(checkNotNull(key))
+  val lowerRect=bounds(checkNotNull(lower))
+  val dp=host.resources.displayMetrics.density
+  val x=upperRect.exactCenterX()
+  // The keyboard exposes the painted key faces, rounded out to full pixels.
+  // Use their gap, not an assumed row height or the IME window's bottom.
+  val contact=(upperRect.bottom+lowerRect.top)/2f+dp
+  val release=upperRect.bottom-4f*dp
+  check(x>lowerRect.left && x<lowerRect.right && contact>upperRect.bottom &&
+   contact<lowerRect.top && upperRect.contains(x.toInt(),release.toInt())){"Invalid test key geometry"}
+  actions.put(JSONObject().put("step",step).put("gapDp",(lowerRect.top-upperRect.bottom)/dp))
+  var down=0L
+  for(action in listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_MOVE,MotionEvent.ACTION_UP)){
+   val y=if(action==MotionEvent.ACTION_DOWN)contact else release
+   val window=checkNotNull(keyboardWindow()){"Test keyboard closed"}
+   val area=Rect().also{window.getBoundsInScreen(it)}
+   check(window.id==windowId && area.contains(x.toInt(),y.toInt())){"Test keyboard moved"}
+   check(main{field===host.text && host.hasWindowFocus() && field.hasFocus()}){"Test field changed"}
+   val now=SystemClock.uptimeMillis()
+   if(action==MotionEvent.ACTION_DOWN)down=now
+   val event=MotionEvent.obtain(down,now,action,x,y,0).apply{source=InputDevice.SOURCE_TOUCHSCREEN}
+   try{check(ui.injectInputEvent(event,!avd || action==MotionEvent.ACTION_UP))}finally{event.recycle()}
+   if(action!=MotionEvent.ACTION_UP)SystemClock.sleep(16)
+  }
+ }
  private fun typingChecks(){
   case("Q37 Physical touches after a period in English and Russian editors"){
    // Start with a distinct view. A pending initial focus event on the
@@ -250,6 +349,42 @@ class QaRunner:Instrumentation() {
     expectCursorAtEnd("Первая\n")
     tap("Д");tap("а")
     expectCursorAtEnd("Первая\nДа")
+   }
+  }
+  case("Q41 Russian misspelling survives continuous input into the next word"){
+   inRussianTextEditor{rapidWordBoundary()}
+  }
+  case("Q42 One manual space before a question mark and one after it"){
+   inRussianTextEditor{
+    focus(host.text,"Как дела")
+    tap("Пробел")
+    expectCursorAtEnd("Как дела ")
+    tap("123")
+    await("Russian punctuation layer"){find("АБВ")!=null && find("?")!=null}
+    tap("?")
+    expectCursorAtEnd("Как дела?")
+    tap("Пробел")
+    expectCursorAtEnd("Как дела? ")
+    tap("Д");tap("а")
+    expectCursorAtEnd("Как дела? Да")
+   }
+  }
+  case("Q43 Bottom-row letters recovered from the gap above Space and Enter"){
+   inRussianTextEditor(forceReturn=true){
+    focus(host.text,"В")
+    val windowId=checkNotNull(keyboardWindow()).id
+    var expected="В"
+    for(letter in listOf("и","т","ю")){
+     bottomRowStroke(letter,if(letter=="ю")"↵" else "Пробел",windowId)
+     expected+=letter
+     expectCursorAtEnd(expected)
+    }
+    // Ordinary taps must still work without an unexpected space or newline.
+    for(letter in listOf("ш","а")){
+     check(keyboardWindow()?.id==windowId && main{field===host.text}){"Test input changed"}
+     tap(letter)
+    }
+    expectCursorAtEnd("Витюша")
    }
   }
  }

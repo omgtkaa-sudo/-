@@ -130,6 +130,11 @@ internal class TypingAssistant(
             words.valid[s] and 1 != 0 || s in KEEP_LITERAL || lang == "ru" && russianForm(s))
     }
 
+    // The automatic correction policy treats some lower-case surname collisions as typos.
+    // Unknown-word highlighting must still skip every entry from the name index.
+    fun protectedSpelling(s:String, lang:String) =
+        recognized(s,lang) || vocab(lang).valid[s] and 2 != 0
+
     fun exception(s: String, lang: String) = vocab(lang).fixes[s]
 
     private enum class Kind(val bonus: Double) {

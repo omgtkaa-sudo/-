@@ -1,0 +1,248 @@
+package ru.omgtka.keyboard
+
+import android.graphics.Typeface
+import android.os.Looper
+import android.text.InputType
+import android.text.Selection
+import android.text.Spanned
+import android.text.style.StyleSpan
+import android.text.style.SuggestionSpan
+import android.view.View
+import android.view.inputmethod.BaseInputConnection
+import org.junit.*
+import org.junit.Assert.*
+import org.junit.runner.RunWith
+import org.robolectric.*
+import org.robolectric.annotation.Config
+import java.time.Duration
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk=[34])
+class ContinuousSpellingTest {
+    private lateinit var ime:KeyboardUnitTest.FakeIme
+    private lateinit var controller:org.robolectric.android.controller.ServiceController<KeyboardUnitTest.FakeIme>
+    private val text get()=ime.input.editable!!
+    private val strange="лвтсчпамтсбичитсььс"
+    private val normal=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+
+    @Before fun init(){
+        controller=Robolectric.buildService(KeyboardUnitTest.FakeIme::class.java).create()
+        ime=controller.get()
+        ime.prefs.edit().clear().putBoolean("haptic",false).commit()
+        ime.input=BaseInputConnection(View(ime),true)
+        ime.lexicon=LexiconCache.get(ime)
+        ime.onCreateInputView()
+        put("")
+    }
+    @After fun close(){controller.destroy()}
+    private fun put(value:String,pos:Int=value.length,type:Int=normal,language:String="ru"){
+        text.clear()
+        text.clearSpans()
+        text.append(value)
+        Selection.setSelection(text,pos)
+        ime.editor.inputType=type
+        ime.editor.initialSelStart=pos
+        ime.editor.initialSelEnd=pos
+        ime.onStartInput(ime.editor,false)
+        ime.lang=language
+        ime.refresh()
+    }
+    private fun key(value:String){
+        ime.key(value)
+        ime.selectedStart=Selection.getSelectionStart(text)
+        ime.selectedEnd=Selection.getSelectionEnd(text)
+    }
+    private fun type(value:String){value.forEach{key(if(it==' ')"space" else it.toString())}}
+    // Advance the debounce clock and synchronize with the worker before checking its result.
+    private fun settle(){
+        val loop=Shadows.shadowOf(Looper.getMainLooper())
+        val field=KeyboardService::class.java.getDeclaredField("worker").apply{isAccessible=true}
+        val worker=field.get(ime) as java.util.concurrent.ExecutorService
+        repeat(5){
+            loop.idleFor(Duration.ofMillis(250))
+            worker.submit{}.get(10,java.util.concurrent.TimeUnit.SECONDS)
+        }
+        loop.idleFor(Duration.ofMillis(250))
+    }
+    private fun marks()=text.getSpans(0,text.length,SuggestionSpan::class.java).filter{
+        it.flags and SuggestionSpan.FLAG_MISSPELLED!=0
+    }.sortedBy{text.getSpanStart(it)}
+    private fun unchanged(value:String,pos:Int=value.length){
+        assertEquals(value,text.toString())
+        assertEquals(pos,Selection.getSelectionStart(text))
+        assertEquals(pos,Selection.getSelectionEnd(text))
+        assertEquals(-1,BaseInputConnection.getComposingSpanStart(text))
+        assertEquals(-1,BaseInputConnection.getComposingSpanEnd(text))
+    }
+    private fun marked(vararg ranges:IntRange){
+        val actual=marks().map{text.getSpanStart(it) until text.getSpanEnd(it)}
+        assertEquals(ranges.toList(),actual)
+    }
+
+    @Test fun noGuessNeededForAnUnderline(){
+        put(strange);settle()
+        unchanged(strange);marked(strange.indices)
+        assertTrue(marks().single().suggestions.isEmpty())
+        assertEquals("ru",marks().single().localeObject?.language)
+        assertEquals(null,ime.lexicon!!.correction(strange,"ru"))
+    }
+    @Test fun noPauseAtBoundaryDoesNotDropTheUnderline(){
+        put("Вот ")
+        type("$strange с")
+        settle()
+        unchanged("Вот $strange с")
+        marked(4 until 4+strange.length)
+        type("лово");settle()
+        unchanged("Вот $strange слово")
+        marked(4 until 4+strange.length)
+    }
+    @Test fun fastTypingChecksSeveralCompletedWordsWhenAutocorrectIsOff(){
+        ime.prefs.edit().putBoolean("autocorrect",false).commit()
+        put("Вот ")
+        type("превет мир $strange текст да")
+        settle()
+        val value="Вот превет мир $strange текст да"
+        unchanged(value)
+        val start=value.indexOf(strange)
+        marked(4 until 10,start until start+strange.length)
+        assertTrue(marks().first().suggestions.contains("привет"))
+    }
+    @Test fun olderWordAndCurrentWordCanBothHaveMarks(){
+        ime.prefs.edit().putBoolean("autocorrect",false).commit()
+        put("Ещё ")
+        type("$strange ашибка")
+        settle()
+        unchanged("Ещё $strange ашибка")
+        marked(4 until 4+strange.length,text.length-6 until text.length)
+    }
+    @Test fun changesToFocusSelectionOrSettingsCancelPendingStyling(){
+        put(strange);type(" с")
+        Selection.setSelection(text,0,3)
+        ime.onUpdateSelection(text.length,text.length,0,3,-1,-1)
+        settle();marked()
+        assertEquals(0,Selection.getSelectionStart(text))
+        assertEquals(3,Selection.getSelectionEnd(text))
+        put(strange);type(" с");put("Другое поле");settle()
+        unchanged("Другое поле");marked()
+        put(strange);type(" с")
+        ime.prefs.edit().putBoolean("spellcheck",false).commit()
+        settle();unchanged("$strange с");marked()
+    }
+    @Test fun longWordAndCursorStayIntactInsideAnExistingParagraph(){
+        val value="Раз $strange конец"
+        put(value,7)
+        val bold=StyleSpan(Typeface.BOLD)
+        text.setSpan(bold,4,4+strange.length,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        settle()
+        unchanged(value,7);marked(4 until 4+strange.length)
+        val style=text.getSpans(4,4+strange.length,StyleSpan::class.java).single()
+        assertEquals(Typeface.BOLD,style.style)
+        assertEquals(4,text.getSpanStart(style))
+        assertEquals(4+strange.length,text.getSpanEnd(style))
+    }
+    @Test fun personalAndSensitiveTextNeverReceivesFallbackMarks(){
+        for(type in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,InputType.TYPE_TEXT_VARIATION_URI,
+            InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)){
+            put(strange,type=normal or type);settle();unchanged(strange);marked()
+        }
+        for(value in listOf("@$strange","#$strange","https://$strange","user_$strange","123$strange")){
+            put(value);type(" с");settle();unchanged("$value с");marked()
+        }
+        put(strange+".com",strange.length);settle();marked()
+        ime.prefs.edit().putStringSet("personalWords",setOf(strange)).commit()
+        put(strange);type(" с");settle();unchanged("$strange с");marked()
+    }
+    @Test fun suggestionsSwitchDoesNotDisableSpelling(){
+        ime.prefs.edit().putBoolean("suggestions",false).commit()
+        put("qwrdxvnklxmd",language="en");type(" a");settle()
+        unchanged("qwrdxvnklxmd a");marked(0 until 12)
+    }
+    @Test fun punctuationJoinsAnOwnedSpaceWithoutEatingIntentionalIndentation(){
+        for(mark in listOf("?",".","!",",",":",";","…")){
+            put("Как дела");key("space");key("layer");key(mark);key("space");key("д");key("а")
+            unchanged("Как дела"+mark+if(mark in listOf("?",".","!","…"))" Да" else " да")
+        }
+        put("Слово ");key("?");unchanged("Слово ?")
+        put("Новая строка\n");key("space");key("?");unchanged("Новая строка\n ?")
+        put("Начало");key("space");key("enter");unchanged("Начало \n")
+        put("строка");key("space");put("другая ");key("?");unchanged("другая ?")
+    }
+    @Test fun punctuationJoinsAutoCorrectionAndKeepsUndo(){
+        put("Превет");key("space");key("layer");key("?")
+        unchanged("Привет?")
+        key("delete");unchanged("Превет")
+        key("space");key("!");unchanged("Превет!")
+        put("Прив");ime.pickCandidate("Привет");key("space");key("layer");key("?")
+        unchanged("Привет?")
+    }
+    @Test fun doNotTrimASelectionAnotherEditorOrAPassword(){
+        put("Один");key("space")
+        text.replace(0,text.length,"Два  ")
+        Selection.setSelection(text,text.length)
+        key("?");unchanged("Два  ?")
+        for(type in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_URI,InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)){
+            put("Набор",type=normal or type);key("space");key("?");unchanged("Набор ?")
+        }
+    }
+
+    private fun spaced(start:Long,gap:Long,third:String){
+        ime.keyAt("space",start)
+        ime.keyAt("space",start+gap)
+        ime.keyAt(third,start+gap+120)
+    }
+    @Test fun smartSpacingOnlyJoinsRecentGapsBetweenWords(){
+        val now=android.os.SystemClock.uptimeMillis()
+        put("Вижу");spaced(now,430,"т");unchanged("Вижу т")
+        put("Вижу");spaced(now,430,"?");unchanged("Вижу?")
+        put("Вижу");spaced(now,150,"в");unchanged("Вижу. В")
+        put("Вижу");spaced(now,1100,"т");unchanged("Вижу  т")
+        put("Вижу");ime.keyAt("space",now);ime.keyAt("space",now+430)
+        ime.keyAt("в",now+2500);unchanged("Вижу  в")
+        put("\n");spaced(now,430,"д");unchanged("\n  Д")
+        put("Слово");ime.keyAt("space",now);ime.keyAt("space",now+430);ime.keyAt("space",now+900)
+        ime.keyAt("д",now+1050);unchanged("Слово   д")
+        put("Начало  ");key("в");unchanged("Начало  в")
+        put("Пример");ime.keyAt("space",now);ime.keyAt("space",now+510)
+        text.replace(0,text.length,"Второй  ")
+        Selection.setSelection(text,text.length);ime.keyAt("в",now+580);unchanged("Второй  в")
+        ime.prefs.edit().putBoolean("smartSpacing",false).commit()
+        put("Снова");spaced(now,430,"д");unchanged("Снова  д")
+        put("Снова");key("space");key("layer");key("?");unchanged("Снова ?")
+    }
+    @Test fun touchedPunctuationLeavesAWordAndARealAddressIntact(){
+        for(token in listOf("https://site.test","@пример","user_id","555","15:00")){
+            put(token);key("space");key("layer");key("?")
+            unchanged("$token ?")
+        }
+        put("Было");key("space");key("layer");key("?");key("space");type("да")
+        unchanged("Было? Да")
+    }
+    @Test fun savingAnUnknownWordAndContinuingRemovesTheMark(){
+        put(strange);settle();marked(strange.indices)
+        ime.keepPersonalWord(strange)
+        settle();unchanged(strange);marked()
+        key("space");key("с");settle();unchanged("$strange с");marked()
+    }
+    @Test fun asynchronousOldResultCannotTouchAChangedContext(){
+        put("Раз ");type("$strange с")
+        text.replace(0,3,"Два")
+        Selection.setSelection(text,text.length)
+        ime.refreshCandidates();settle()
+        unchanged("Два $strange с");marked()
+    }
+    @Test fun switchingToAnotherFieldCancelsOldResultsEvenIfTheTextMatches(){
+        put(strange);type(" с")
+        ime.onFinishInput()
+        put("$strange с",type=normal or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        settle();unchanged("$strange с");marked()
+    }
+    @Test fun linksAreNeverReplacedWithStyledText(){
+        put(strange)
+        val link=android.text.style.URLSpan("https://example.org")
+        text.setSpan(link,0,text.length,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        type(" с");settle()
+        unchanged("$strange с");marked()
+        assertEquals(0,text.getSpanStart(link));assertEquals(strange.length,text.getSpanEnd(link))
+    }
+}

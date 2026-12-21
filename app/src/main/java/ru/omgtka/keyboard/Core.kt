@@ -58,6 +58,7 @@ class Lexicon(context: Context) {
   for(w in words) for(n in 1..min(5,w.text.length)) { val list=prefix.getOrPut(w.text.take(n)){ArrayList()}; if(list.size<8)list.add(w.text) }
   prefixes[lang]=prefix;fullPrefixes[lang]=words.groupBy{it.text.take(3)}
  } }
+ private val unknownSpelling=UnknownSpelling(dictionaries)
  private val contextModel=ContextLanguageModel(context)
  fun nextWords(before:String,lang:String)=contextModel.predict(before,lang).filter{SuggestedWords.allow(ContextLanguageModel.normalize(it))}
  private val spatialDecoder=SpatialGestureDecoder()
@@ -76,11 +77,17 @@ class Lexicon(context: Context) {
   else fullPrefixes[lang]?.get(text.take(3)).orEmpty().asSequence().map{it.text}.filter{it.startsWith(text)}.take(9).toList()
 
  /** An unfinished prefix can be a valid completion even when the completed word needs a correction. */
- internal fun spellingFor(raw:String,lang:String,before:String,manual:Set<String>,advice:TypingAdvice):List<String> {
+ internal fun spellingFor(raw:String,lang:String,before:String,manual:Set<String>,advice:TypingAdvice):List<String> =
+  spellingResult(raw,lang,before,manual,advice).alternatives
+ internal fun spellingResult(raw:String,lang:String,before:String,manual:Set<String>,advice:TypingAdvice,after:String=""):SpellingResult {
+  if(!SpellingPolicy.permits(raw,before) || !SpellingPolicy.endsToken(after))return SpellingResult.NONE
   val text=ContextLanguageModel.normalize(raw)
-  if(advice.recognized || !SpellingPolicy.permits(raw,before) || text in manual || raw in manual)return emptyList()
-  if(typing.exception(text,lang)==null && completions(text,lang).isNotEmpty())return emptyList()
-  return advice.alternatives.take(2)
+  if(text in manual || raw in manual)return SpellingResult.NONE
+  if(typing.exception(text,lang)==null && completions(text,lang).isNotEmpty())return SpellingResult.NONE
+  if(!advice.recognized && advice.alternatives.isNotEmpty())
+   return SpellingResult(true,advice.alternatives.take(2))
+  if(raw.length<10 || typing.protectedSpelling(text,lang))return SpellingResult.NONE
+  return if(unknownSpelling.matches(raw,lang,before,manual,advice,after)) SpellingResult(true) else SpellingResult.NONE
  }
  fun spellingSuggestions(raw:String,lang:String,before:String="",manual:Set<String> = emptySet()):List<String> =
   spellingFor(raw,lang,before,manual,advice(raw,lang,before))

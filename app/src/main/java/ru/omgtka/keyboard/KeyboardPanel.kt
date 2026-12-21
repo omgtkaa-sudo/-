@@ -471,8 +471,84 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private data class ReleaseFeedback(val rect:RectF,val started:Long)
  private val releaseFeedback=ArrayList<ReleaseFeedback>(8)
  private fun releaseFeedback(hit:Hit?){if(hit==null||!android.animation.ValueAnimator.areAnimatorsEnabled())return;releaseFeedback.removeAll{it.rect==hit.rect};if(releaseFeedback.size>=8)releaseFeedback.removeAt(0);releaseFeedback.add(ReleaseFeedback(hit.rect,SystemClock.uptimeMillis()));postInvalidateOnAnimation()}
- private data class ExtraTap(val hit:Hit?,val upper:Boolean,val contactTime:Long)
+ // A tap on a painted key belongs to that key. Only the empty strip between
+ // keys is ambiguous. Follow a short settling motion once, without a timer.
+ private class Gap(val x:Float,val y:Float)
+ private var primaryGap:Gap?=null
+ // Give letters a single dp of the otherwise ambiguous split with a command.
+ // Never take a pixel from a painted key, from Space, or a diagonal corner.
+ private fun initialHit(x:Float,y:Float):Hit? {
+  val first=nearest(x,y) ?: return null
+  if(keyLayer!=0)return first
+  val r=first.rect
+  val adjacent=when(first.key.value) {
+   KeyboardModel.SHIFT -> if(y in r.top..r.bottom && x>=r.right+2*d)nearest(r.right+6*d,y) else null
+   KeyboardModel.DELETE -> if(y in r.top..r.bottom && x<=r.left-2*d)nearest(r.left-6*d,y) else null
+   KeyboardModel.ENTER,KeyboardModel.EMOJI -> if(y<=r.top-4*d)nearest(x,r.top-10*d) else null
+   else -> null
+  } ?: return first
+  if(adjacent.key.value.singleOrNull()?.isLetter()!=true)return first
+  val a=adjacent.rect
+  return if((x in a.left..a.right && y in a.bottom..a.bottom+6*d) ||
+            (y in a.top..a.bottom && x in a.left-4*d..a.right+4*d))adjacent else first
+ }
+ private fun gapAt(hit:Hit?,x:Float,y:Float):Gap? {
+  if(hit==null || keyLayer!=0 || hit.key.value==KeyboardModel.LAYER)return null
+  val r=hit.rect
+  if(x in r.left..r.right && y in r.top..r.bottom)return null
+  if(x<0f || x>width || y<0f || y>height)return null
+  return Gap(x,y)
+ }
+ private fun settledHit(first:Hit,gap:Gap,x:Float,y:Float):Hit? {
+  val dx=x-gap.x;val dy=y-gap.y
+  // Returning the first hit locks the choice on an excursion beyond the gap.
+  if(dx*dx+dy*dy>20f*20f*d*d)return first
+  val candidate=nearest(x,y) ?: return null
+  val r=candidate.rect
+  val inset=min(2*d,min(r.width(),r.height())*.2f)
+  if(x !in r.left+inset..r.right-inset || y !in r.top+inset..r.bottom-inset)return null
+  // At most the width of one gap, even in narrow and one-handed layouts.
+  if(gap.x !in r.left-6*d..r.right+6*d || gap.y !in r.top-10*d..r.bottom+10*d)return null
+  val value=candidate.key.value
+  if(value.singleOrNull()?.isLetter()==true)return candidate
+  if(value==KeyboardModel.SPACE && first.key.value.singleOrNull()?.isLetter()==true &&
+     gap.y<r.top && gap.x in r.left..r.right)return candidate
+  return null
+ }
+ private fun settlePrimary(x:Float,y:Float) {
+  val gap=primaryGap ?: return
+  val first=pressed ?: return
+  if(modifierUsed || track || repeated || swiping || alternatives.isNotEmpty() || temporaryLayer!=null)return
+  val target=settledHit(first,gap,x,y) ?: return
+  primaryGap=null
+  if(first.rect==target.rect)return
+  pressed=target;downKey=target.key.value
+  startX=x;startY=y
+  trace.clear();points.clear()
+  if(target.key.value.length==1)addSample(x,y)
+  invalidate()
+ }
+ private data class ExtraTap(var hit:Hit?,val upper:Boolean,val contactTime:Long,var gap:Gap?)
  private val extraTaps=LinkedHashMap<Int,ExtraTap>()
+ private data class PendingTap(val id:Int,var hit:Hit,val contactTime:Long,var gap:Gap?)
+ private var pendingTap:PendingTap?=null
+ private fun settleContacts(e:MotionEvent) {
+  fun target(id:Int,first:Hit,gap:Gap):Hit? {
+   val i=e.findPointerIndex(id)
+   return if(i<0)null else settledHit(first,gap,e.getX(i),e.getY(i))
+  }
+  if(primaryGap!=null){
+   val i=e.findPointerIndex(pointer)
+   if(i>=0)settlePrimary(e.getX(i),e.getY(i))
+  }
+  pendingTap?.let{tap->tap.gap?.let{gap->
+   target(tap.id,tap.hit,gap)?.let{tap.hit=it;tap.gap=null}
+  }}
+  if(extraTaps.isNotEmpty())for((id,tap) in extraTaps){
+   val gap=tap.gap ?: continue
+   target(id,tap.hit ?: continue,gap)?.let{tap.hit=it;tap.gap=null}
+  }
+ }
  private var downKey:String?=null
  private var touchStarted=0L
  private var modifierUsed=false
@@ -484,7 +560,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private val keyShadow=Paint(Paint.ANTI_ALIAS_FLAG)
  private val popupOutline=Paint(Paint.ANTI_ALIAS_FLAG).apply{style=Paint.Style.STROKE;strokeWidth=.7f*d}
  var track=false;var anchor:Int?=null;var alternatives=emptyList<String>();var altIndex=0;var repeated=false;var swiping=false;val trace=ArrayList<Char>();val points=ArrayList<PointF>();var lastMoveX=0f;var lastMoveY=0f
- private val hold=Runnable{val h=pressed?:return@Runnable
+ private val hold=Runnable{resolvePendingTap();primaryGap=null;val h=pressed?:return@Runnable
   if(h.key.value==KeyboardModel.SPACE&&customKey==null){track=true;animateTrack(1f);panel.trackpadActive=true;lastMoveX=touchX;lastMoveY=touchY;ime.currentInputConnection?.finishComposingText();ime.haptic();invalidate()}
   else if(h.key.value==KeyboardModel.DELETE){repeated=true;emit(KeyboardModel.DELETE);touchHandler.postDelayed(repeatDelete,55)}
   else if(h.key.value==KeyboardModel.EMOJI && customKey==null){panel.languageMenu();cancel()}
@@ -589,11 +665,12 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   if(!android.animation.ValueAnimator.areAnimatorsEnabled()){trackProgress=target;invalidate();return}
   trackAnimation=android.animation.ValueAnimator.ofFloat(trackProgress,target).apply{duration=110;interpolator=android.view.animation.DecelerateInterpolator();addUpdateListener{trackProgress=it.animatedValue as Float;invalidate()};start()}
  }
- private fun addSample(px:Float,py:Float){
-  if(points.lastOrNull()?.let{hypot(px-it.x,py-it.y)<d}==true)return
+ private fun addSample(px:Float,py:Float):Hit? {
+  if(points.lastOrNull()?.let{hypot(px-it.x,py-it.y)<d}==true)return null
   points.add(PointF(px,py));val h=nearest(px,py)
   if(h?.key?.value?.let{it.length==1&&it[0].isLetter()}==true){val ch=h.key.value.lowercase()[0];if(trace.lastOrNull()!=ch)trace.add(ch)}
   if(points.size>512){for(i in points.lastIndex-1 downTo 1 step 2)points.removeAt(i)}
+  return h
  }
  private fun emitHit(h:Hit,upper:Boolean=false,contactTime:Long=touchStarted) {
   val value=h.key.value
@@ -608,26 +685,65 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  }
 
  private fun sampleSwipe(x:Float,y:Float,time:Long) {
-  addSample(x,y)
+  val current=addSample(x,y) ?: return
   if(swiping || trace.size<2)return
+  // A roll off the letter row onto Space cannot start decoding a whole word.
+  if(current.key.value.singleOrNull()?.isLetter()!=true || !current.rect.contains(x,y))return
   val start=pressed ?: return
   val pitch=start.rect.width()+6*d
   // Quick rolls to the next key are common. A deliberate slow glide may be a short word.
   val threshold=if(time-touchStarted>=110L) max(24*d,.8f*pitch) else max(36*d,1.25f*pitch)
-  if(hypot(x-startX,y-startY)>=threshold)swiping=true
+  if(hypot(x-startX,y-startY)>=threshold){swiping=true;primaryGap=null}
  }
- private fun finishPrimary(px:Float,py:Float){
+ private fun finishPrimary(px:Float,py:Float,discard:Boolean=false){
   releaseFeedback(pressed)
   touchHandler.removeCallbacks(hold);touchHandler.removeCallbacks(repeatDelete);touchX=px;touchY=py
-  if(!modifierUsed&&!track&&!repeated){
+  if(!discard&&!modifierUsed&&!track&&!repeated){
    if(temporaryLayer!=null){if(shortcutLayer)nearest(px,py)?.takeIf{it.key.value.length==1}?.let{emitHit(it)}}
    else if(swiping){addSample(px,py);ime.swipe(trace.toList(),points.map{GesturePoint(it.x,it.y)},gestureLayout())}
    else if(alternatives.isNotEmpty())emit(alternatives[altIndex])
    else if(py in 0f..height.toFloat()&&px in 0f..width.toFloat())pressed?.let{emitHit(it,downKey==KeyboardModel.SHIFT&&it.key.value.length==1)}
   }
-  if(temporaryLayer!=null&&shortcutLayer){switchLayer(temporaryLayer!!)}
+  if(temporaryLayer!=null&&(shortcutLayer||discard)){switchLayer(temporaryLayer!!)}
   if(track){track=false;panel.trackpadActive=false;animateTrack(0f)}
-  temporaryLayer=null;pressed=null;pointer=-1;downKey=null;swiping=false;trace.clear();points.clear();alternatives=emptyList();invalidate();performClick()
+  temporaryLayer=null;primaryGap=null;pressed=null;pointer=-1;downKey=null;swiping=false;trace.clear();points.clear();alternatives=emptyList();invalidate()
+  if(!discard)performClick()
+ }
+ // The first thumb may still be settling in a gap. On Android 13+ either thumb
+ // can also be rejected on POINTER_UP. Wait for a lift, long press or third contact.
+ private fun pendingOnOverlap(e:MotionEvent):PendingTap? {
+  if((Build.VERSION.SDK_INT<33 && primaryGap==null) || e.pointerCount!=2 || pointer<0 || keyLayer!=0 ||
+     customKey!=null || swiping || alternatives.isNotEmpty() || repeated)return null
+  val first=pressed ?: return null
+  val value=first.key.value
+  if(primaryGap==null && value!=KeyboardModel.SPACE && value.singleOrNull()?.isLetter()!=true)return null
+  if(touchX !in 0f..width.toFloat() || touchY !in 0f..height.toFloat())return null
+  // The number switch is applied immediately on contact.
+  val i=e.actionIndex
+  if(nearest(e.getX(i),e.getY(i))?.key?.value==KeyboardModel.LAYER)return null
+  return PendingTap(pointer,first,touchStarted,primaryGap)
+ }
+ private fun resolvePendingTap(rejected:Int=-1) {
+  val tap=pendingTap ?: return
+  pendingTap=null
+  if(tap.id==rejected)return
+  val oldShift=keyShift
+  emitHit(tap.hit,contactTime=tap.contactTime)
+  // A held second letter's alternatives must use the newly committed case.
+  if(keyShift!=oldShift && downKey?.singleOrNull()?.isLetter()==true)pressed=initialHit(startX,startY)
+  performClick()
+ }
+ private fun lift(e:MotionEvent) {
+  val i=e.actionIndex
+  val id=e.getPointerId(i)
+  val rejected=Build.VERSION.SDK_INT>=33 && e.flags and MotionEvent.FLAG_CANCELED!=0
+  resolvePendingTap(if(rejected)id else -1)
+  when {
+   id==pointer && track -> cancel()
+   id==pointer -> finishPrimary(e.getX(i),e.getY(i),discard=rejected)
+   rejected -> {extraTaps.remove(id);invalidate()}
+   else -> finishExtra(id,e.getX(i),e.getY(i))
+  }
  }
  // Alternate thumbs can start the next letter while the previous finger is still down.
  // Resolve that earlier tap before reading the layout and case for the new contact.
@@ -639,7 +755,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
 
  private fun finishExtra(id:Int,px:Float,py:Float) {
   val tap=extraTaps.remove(id) ?: return
-  // Keep the original key on overlap. Re-targeting at lift-off can turn Space into Enter.
+  // Painted keys remain locked on overlap, including Space next to Enter.
   if(px in 0f..width.toFloat() && py in 0f..height.toFloat())tap.hit?.let {
    releaseFeedback(it)
    emitHit(it,tap.upper,tap.contactTime)
@@ -652,7 +768,8 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   pointer=e.getPointerId(index);touchStarted=e.eventTime
   startX=e.getX(index);startY=e.getY(index)
   touchX=startX;touchY=startY;lastMoveX=touchX;lastMoveY=touchY
-  pressed=nearest(touchX,touchY);downKey=pressed?.key?.value
+  pressed=initialHit(touchX,touchY);downKey=pressed?.key?.value
+  primaryGap=gapAt(pressed,touchX,touchY)
   pressed?.let{h->
    ime.haptic()
    if(ime.prefs.getBoolean("sound",false))playSoundEffect(SoundEffectConstants.CLICK)
@@ -663,21 +780,31 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   invalidate()
  }
  override fun onTouchEvent(e:MotionEvent):Boolean{
+  if(e.actionMasked!=MotionEvent.ACTION_DOWN && e.actionMasked!=MotionEvent.ACTION_CANCEL)settleContacts(e)
   when(e.actionMasked){
    MotionEvent.ACTION_DOWN->{startPress(e,0);return true}
    MotionEvent.ACTION_POINTER_DOWN->{
     if(track){anchor=ime.selectedEnd;invalidate();return true}
-    val i=e.actionIndex;val id=e.getPointerId(i);val upper=downKey==KeyboardModel.SHIFT
+    resolvePendingTap()
+    val i=e.actionIndex;val id=e.getPointerId(i)
+    // An unsettled gap next to Shift can still become a lowercase letter.
+    val upper=downKey==KeyboardModel.SHIFT && primaryGap==null
     if(!upper&&temporaryLayer==null){
      // Finish the older press once, including its selected variant or Delete repeat.
      // The new thumb owns the long-press timer from contact, regardless of lift order.
-     if(pointer>=0)finishPrimary(touchX,touchY)
+     val earlier=pendingOnOverlap(e)
+     if(pointer>=0)finishPrimary(touchX,touchY,discard=earlier!=null)
      commitOverlappingTap(e)
-     startPress(e,i);return true
+     startPress(e,i)
+     pendingTap=earlier
+     return true
     }
-    if(upper)modifierUsed=true else shortcutLayer=true
+    // A held 123, like Shift, is only a modifier when a second finger types.
+    modifierUsed=true
+    if(!upper)shortcutLayer=true
     commitOverlappingTap(e)
-    extraTaps[id]=ExtraTap(nearest(e.getX(i),e.getY(i)),upper,e.eventTime);ime.haptic();invalidate();return true
+    val x=e.getX(i);val y=e.getY(i);val hit=initialHit(x,y)
+    extraTaps[id]=ExtraTap(hit,upper,e.eventTime,gapAt(hit,x,y));ime.haptic();invalidate();return true
    }
    MotionEvent.ACTION_MOVE->{
     val i=e.findPointerIndex(pointer);if(i<0){invalidate();return true};touchX=e.getX(i);touchY=e.getY(i)
@@ -701,12 +828,12 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
      }
     };invalidate();return true
    }
-   MotionEvent.ACTION_POINTER_UP->{val i=e.actionIndex;val id=e.getPointerId(i);if(id==pointer){if(track){cancel();return true};finishPrimary(e.getX(i),e.getY(i))}else finishExtra(id,e.getX(i),e.getY(i));return true}
-   MotionEvent.ACTION_UP->{val id=e.getPointerId(0);if(id==pointer)finishPrimary(e.x,e.y)else finishExtra(id,e.x,e.y);cancel();return true}
+   MotionEvent.ACTION_POINTER_UP->{lift(e);return true}
+   MotionEvent.ACTION_UP->{lift(e);cancel();return true}
    MotionEvent.ACTION_CANCEL->{temporaryLayer?.let{switchLayer(it)};cancel();return true}
   };return true
  }
- fun cancel(){touchHandler.removeCallbacks(hold);touchHandler.removeCallbacks(repeatDelete);pressed=null;repeated=false;track=false;panel.trackpadActive=false;animateTrack(0f);anchor=null;alternatives=emptyList();trace.clear();points.clear();swiping=false;pointer=-1;extraTaps.clear();downKey=null;modifierUsed=false;shortcutLayer=false;temporaryLayer=null;invalidate()}
+ fun cancel(){touchHandler.removeCallbacks(hold);touchHandler.removeCallbacks(repeatDelete);pendingTap=null;primaryGap=null;pressed=null;repeated=false;track=false;panel.trackpadActive=false;animateTrack(0f);anchor=null;alternatives=emptyList();trace.clear();points.clear();swiping=false;pointer=-1;extraTaps.clear();downKey=null;modifierUsed=false;shortcutLayer=false;temporaryLayer=null;invalidate()}
  override fun performClick():Boolean{super.performClick();return true}
  override fun onDetachedFromWindow(){
   resetVirtualFocus()

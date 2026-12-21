@@ -43,10 +43,23 @@ open class KeyboardService:InputMethodService() {
  private var movedCursor:Int?=null
  private var pendingCaseSync=false
  private var manualCase=false
- // Only a gap inserted by choosing a candidate is disposable. Match the live editor before replacing it.
+ // Never trim spaces inherited from an editor. Keep a short anchor for the space we typed.
  private data class CandidateGap(val cursor:Int,val left:String,val right:String)
  private var candidateGap:CandidateGap?=null
  private var lastSpace:CandidateGap?=null
+ private data class TypedGap(val anchor:CandidateGap,val size:Int,val time:Long)
+ private fun TypedGap.matches(s:CandidateContext)=anchor.matches(s) && s.before.endsWith(if(size==2)"  " else " ")
+ private var typedGap:TypedGap?=null
+ private fun smartSpacing()=prose && !privateField && prefs.getBoolean("smartSpacing",true)
+ // Only two recent space taps in this field can be condensed between words.
+ // Never scan or normalize a draft, formatting whitespace, or pasted text.
+ private fun letterAfterSpaces(gap:TypedGap?,typed:String,time:Long,ic:InputConnection):Boolean {
+  if(gap==null || gap.size!=2 || time-gap.time !in 0L..1500L ||
+     typed.singleOrNull()?.isLetter()!=true || !smartSpacing())return false
+  val now=candidateContext()
+  if(!gap.matches(now) || !now.canComplete() || now.editingEarlierWord())return false
+  return replaceTail(ic,"  "," "+typed)
+ }
  private fun CandidateGap.matches(s:CandidateContext)=s.end()==cursor &&
      s.before.endsWith(left) && s.after.take(24)==right
 
@@ -89,7 +102,8 @@ open class KeyboardService:InputMethodService() {
  var session=0;private var suggestionTicket=0;var selectedStart=0;var selectedEnd=0
  private var spellingEdit=false
 
- private var lastSpelling:Pair<CandidateContext,List<String>>?=null
+ private data class SpellingSignature(val snapshot:CandidateContext,val start:Int,val result:SpellingResult)
+ private var lastSpelling:SpellingSignature?=null
  private var candidateRefreshTask:Runnable?=null
  private var spellingRefreshTask:Runnable?=null
  private data class TypingSettings(val enabled:Boolean,val level:T9Level,val layout:Boolean,val personal:Set<String>)
@@ -99,14 +113,63 @@ open class KeyboardService:InputMethodService() {
  // Only the most recent result, scoped to this field and its exact selection.
  // Reuse it for a space or punctuation, without queuing a tap behind the worker.
  private var preparedAdvice:TypingAdvice?=null
- private var decoratedWordStart:Int?=null
- private fun cancelSpelling(){spellingRefreshTask?.let{handler.removeCallbacks(it)};spellingRefreshTask=null;lastSpelling=null;decoratedWordStart=null}
+ private val closedWords=LinkedHashMap<Int,CompletedWord>()
+ private var reviewTask:Runnable?=null
+ private val recentMarks=LinkedHashMap<Int,Pair<String,SpellingResult>>()
+ private fun cancelSpelling(){
+  spellingRefreshTask?.let{handler.removeCallbacks(it)};spellingRefreshTask=null
+  reviewTask?.let{handler.removeCallbacks(it)};reviewTask=null
+  closedWords.clear();recentMarks.clear();lastSpelling=null
+ }
+ private fun rememberWord(word:String,preceding:String,end:Int,language:String) {
+  if(word.length !in 3..32 || !prefs.getBoolean("spellcheck",true) || !SpellingPolicy.permits(word,preceding))return
+  closedWords[end]=CompletedWord(word,language,end,preceding.takeLast(16))
+  if(closedWords.size>8)closedWords.remove(closedWords.keys.first())
+ }
+ private fun reviewClosedWords(ticket:Int,generation:Int) {
+  reviewTask=null
+  if(!alive || ticket!=suggestionTicket || generation!=session || closedWords.isEmpty() ||
+     privateField || !prose || spellingEdit || gestureBusy || voiceActive || !prefs.getBoolean("spellcheck",true))return
+  val dictionary=lexicon?:return
+  val snapshot=candidateContext()
+  val cursor=snapshot.cursor?:(selectedStart to selectedEnd)
+  if(cursor.second<snapshot.before.length || cursor.first!=cursor.second || !snapshot.selected.isNullOrEmpty())return
+  val current=SpellingTarget.at(snapshot.before,snapshot.after)
+  val pending=closedWords.values.filter{it.end!=current?.let{q->cursor.second+q.endFromCursor}}
+  if(pending.isEmpty())return
+  val tasks=pending.mapNotNull{item->
+   val target=item.target(snapshot.before,cursor.second)?:return@mapNotNull null
+   item to target
+  }
+  if(tasks.isEmpty()){pending.forEach{closedWords.remove(it.end)};return}
+  val options=typingSettings()
+  val manual=replacements().keys+options.personal
+  worker.execute {
+   val results=tasks.map{(item,target)->
+    if(!alive || generation!=session || ticket!=suggestionTicket)return@execute
+    val advice=t9Advice(dictionary,target.word,item.language,target.preceding,options,null)
+    val result=dictionary.spellingResult(target.word,item.language,target.preceding,manual,advice,
+      snapshot.before.takeLast(-target.endFromCursor)+snapshot.after)
+    Triple(item,target,result)
+   }
+   handler.post{
+    if(!alive || generation!=session || ticket!=suggestionTicket || privateField || !prose ||
+       options!=typingSettings() || !prefs.getBoolean("spellcheck",true) || snapshot!=candidateContext())return@post
+    for((item,target,result) in results){
+     if(ticket!=suggestionTicket || generation!=session || !alive)return@post
+     if(result.misspelled || recentMarks.containsKey(item.end-item.word.length))
+      styleWord(snapshot,target,result,item.language)
+    }
+    pending.forEach{item->if(closedWords[item.end]==item)closedWords.remove(item.end)}
+   }
+  }
+ }
  private var doubleSpaceTime=-1000L;private var correction:Correction?=null;private var lastShiftTime=-1000L
  private data class Correction(val original:CharSequence,val replacement:String,val end:Int,val boundary:String=" ",val suffix:String="",val left:String="",val offerUndo:Boolean=false)
  private data class Rejected(val word:String,val end:Int)
  private var rejected:Rejected?=null
  private var layoutTail:String?=null
- private fun forgetCorrections(){lastSpace=null;candidateGap=null;movedCursor=null;correction=null;rejected=null;layoutTail=null;lastCandidateRender=null;preparedAdvice=null}
+ private fun forgetCorrections(){lastSpace=null;typedGap=null;candidateGap=null;movedCursor=null;correction=null;rejected=null;layoutTail=null;lastCandidateRender=null;preparedAdvice=null}
  override fun onCreate(){super.onCreate();current=this;
   if(Build.VERSION.SDK_INT>=31)runCatching{val wm=getSystemService(WindowManager::class.java);wm.addCrossWindowBlurEnabledListener(mainExecutor,blurListener);materialWindowManager=wm}
 lang=prefs.getString("language","ru")?:"ru";worker.execute{
@@ -146,7 +209,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   // A delayed callback from the previous character may arrive after an edit.
   // Validate the live context on undo, and eagerly discard on a selection.
   if(newSelStart!=newSelEnd){
-   correction=null;rejected=null;layoutTail=null;candidateGap=null;lastSpace=null
+   correction=null;rejected=null;layoutTail=null;candidateGap=null;lastSpace=null;typedGap=null
   }else if(!spellingEdit && newSelEnd>=0 && (newSelEnd!=oldSelEnd || oldSelStart!=oldSelEnd)){
    pendingCaseSync=true
    if(newSelEnd<oldSelEnd){
@@ -154,6 +217,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
     doubleSpaceTime=-1000L
    }
    candidateGap?.let{if(oldSelEnd==it.cursor && newSelEnd!=it.cursor)candidateGap=null}
+   typedGap?.let{if(oldSelEnd==it.anchor.cursor && newSelEnd!=it.anchor.cursor)typedGap=null}
   }
   if(newSelStart==newSelEnd){
    correction?.let{if(oldSelEnd==it.end && newSelEnd!=it.end)correction=null}
@@ -207,6 +271,10 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  }
  private fun performKey(value:String,updateShift:Boolean=true,contactTime:Long){inputRevision++;val ic=currentInputConnection?:return
   if(value!=KeyboardModel.SPACE && value!=" "){doubleSpaceTime=-1000L;lastSpace=null}
+  val precedingGap=typedGap
+  if(value!=KeyboardModel.LAYER && value!=KeyboardModel.SYMBOL && value!=KeyboardModel.SHIFT &&
+     value!=KeyboardModel.SPACE && value!=" " &&
+     (value.length!=1 || value[0] !in ".,!?;:…"))typedGap=null
   if(value!=KeyboardModel.SHIFT)lastShiftTime=-1000L
   when(value){
    KeyboardModel.SHIFT->{manualCase=true;shiftRevision++;val now=contactTime;shift=if(now-lastShiftTime in 0L until 280L)2 else if(shift==0)1 else 0;lastShiftTime=now;panel.updateKeys();return}
@@ -247,7 +315,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   rejected=null
   val letter=value.singleOrNull()?.isLetter()==true
   val typed=if(updateShift && shift>0 && letter)value.uppercase() else value
-  if(ic.commitText(typed,1) && updateShift && shift!=2){
+  if((letterAfterSpaces(precedingGap,typed,contactTime,ic) || ic.commitText(typed,1)) && updateShift && shift!=2){
    if(value.length==1 && value[0] in "«»“”„‘’\"'()[]{}")autoShift()
    else { shift=0;manualCase=false }
   }
@@ -294,7 +362,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   refresh()
  }
  fun delete(updateShift:Boolean=true){
-  candidateGap=null;movedCursor=null
+  candidateGap=null;typedGap=null;movedCursor=null
   inputRevision++
   val ic=currentInputConnection?:return
   val gesture=gestureCommit
@@ -322,11 +390,14 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  private fun space(updateShift:Boolean,now:Long){
   val ic=currentInputConnection?:return
   val s=if(sentenceField && !privateField)candidateContext()else null
+  val prior=typedGap
+  typedGap=null
   var prefix=s?.before?.takeLast(128)
   if(prose && s!=null){
    if(candidateGap?.matches(s)==true){
     // Confirm the suggested space once, and allow a second tap to insert a period.
     lastSpace=candidateGap
+    if(smartSpacing())typedGap=candidateGap?.let{TypedGap(it,1,now)}
     candidateGap=null
     doubleSpaceTime=now
    }else if(prefs.getBoolean("period",true) && now-doubleSpaceTime in 0L until 350L && lastSpace?.matches(s)==true &&
@@ -345,6 +416,18 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
     lastSpace=when {
      applied!=null -> CandidateGap(applied.end,(applied.left+applied.replacement+" ").takeLast(48),applied.suffix)
      end!=null -> CandidateGap(end+1,(s.before.takeLast(47)+" "),s.after.take(24))
+     else -> null
+    }
+    // A following punctuation key can join this word even through the 123 layer.
+    // Keep typed spaces literal until the next character resolves the intent.
+    val anchor=lastSpace
+    val previous=s.before.lastOrNull()
+    typedGap=when{
+     !smartSpacing() || anchor==null || !s.canComplete() || !s.selected.isNullOrEmpty() -> null
+     prior?.size==1 && prior.matches(s) && now-prior.time in 0L..850L ->
+      TypedGap(anchor,2,now)
+     previous!=null && (previous.isLetter() || previous in "»”)]}?!….,;:") &&
+        s.before.takeLastWhile{!it.isWhitespace()}.none{it in "@#/\\_="} -> TypedGap(anchor,1,now)
      else -> null
     }
     doubleSpaceTime=now
@@ -413,11 +496,17 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val word=s?.let{TextUnits.wordBefore(it.before)}.orEmpty()
   val skip=rejectedAt(word,end) || s?.editingEarlierWord()==true
   movedCursor=null
+  val joined=typedGap?.takeIf{boundary.length==1 && boundary[0] in ".,!?;:…" && s!=null && smartSpacing() && it.matches(s)}
   val gap=candidateGap
+  val previous=correction?.takeIf{s!=null && it.boundary==" " && it.matches(s)}
+  typedGap=null
   candidateGap=null
   val tail=layoutTail
   correction=null;rejected=null;layoutTail=null
-  if(boundary!=" " && s!=null && gap?.matches(s)==true && replaceTail(ic," ",boundary))return
+  if(boundary!=" " && s!=null && (joined!=null || gap?.matches(s)==true) && replaceTail(ic,if(joined?.size==2)"  " else " ",boundary)){
+   if(boundary!="\n")correction=previous?.copy(boundary=boundary)
+   return
+  }
   if(s==null || end==null || word.isEmpty() || word.length>end || !s.canComplete() || skip) {
    ic.commitText(boundary,1)
    return
@@ -428,7 +517,12 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val cached=lastCandidateRender?.takeIf{it.context==s && it.dictionary===lexicon && it.settings==options && it.layoutTail==tail}?.let{preparedAdvice}
   val advice=if(manual==null && options.enabled)cached?:t9Advice(lexicon,word,s.language,preceding,options,tail)else null
   val replacement=manual?:advice?.automatic
-  if(replacement.isNullOrEmpty() || replacement==word){ic.commitText(boundary,1);return}
+  if(replacement.isNullOrEmpty() || replacement==word){
+   if(ic.commitText(boundary,1) && manual==null &&
+       (advice?.recognized!=true || word.length>=10) &&
+       ContextLanguageModel.normalize(word) !in options.personal)rememberWord(word,preceding,end,s.language)
+   return
+  }
   val styled=formattedWord(ic,word,replacement,boundary)
   if(styled==null || !replaceTail(ic,styled.first,styled.second)){
    ic.commitText(boundary,1)
@@ -458,7 +552,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val old=styled?.first?:original
   val fresh=styled?.second?:leading+chosen+gap
   correction=null;rejected=null;layoutTail=null
-  candidateGap=null;movedCursor=null;doubleSpaceTime=-1000L
+  candidateGap=null;typedGap=null;movedCursor=null;doubleSpaceTime=-1000L
   // Keep the user's original in place when they explicitly choose it.
   if(chosen==original && suffix.isEmpty() && consumeSpace==0){
    if(gap.isNotEmpty() && !ic.commitText(gap,1))return
@@ -496,7 +590,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   suggestionTicket++
   lastCandidateRender=null
   panel.showTransientMessage("Слово добавлено в словарь")
-  scheduleSpelling(candidateContext(),emptyList())
+  scheduleSpelling(candidateContext(),SpellingResult.NONE)
  }
  fun insertEmoji(value:String){if(gestureBusy||drainScheduled||inputQueue.isNotEmpty())enqueue(InputAction.Emoji(value))else insertEmojiNow(value)}
  private fun insertEmojiNow(value:String){gestureCommit=null;forgetCorrections();inputRevision++;currentInputConnection?.commitText(value,1);if(!privateField){val old=prefs.getString("recent","")!!.split(',');prefs.edit().putString("recent",(listOf(value)+old.filter{it.isNotBlank()&&it!=value}).take(48).joinToString(",")).apply()}}
@@ -507,6 +601,11 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val ticket=++suggestionTicket;val generation=session
   val task=Runnable{candidateRefreshTask=null;collectCandidates(ticket,generation)};candidateRefreshTask=task
   handler.postDelayed(task,24)
+  reviewTask?.let{handler.removeCallbacks(it)};reviewTask=null
+  if(closedWords.isNotEmpty()){
+   if(!prose || privateField || !prefs.getBoolean("spellcheck",true))closedWords.clear()
+   else reviewTask=Runnable{reviewClosedWords(ticket,generation)}.also{handler.postDelayed(it,155)}
+  }
  }
  private fun collectCandidates(ticket:Int,generation:Int){
   if(!alive||ticket!=suggestionTicket||generation!=session||!::panel.isInitialized || gestureBusy)return
@@ -548,8 +647,9 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
     if(ticket!=suggestionTicket||generation!=session)return@execute
     val errors=if(checkSpelling) {
      val advice=t9Advice(dictionary,target.word,snapshot.language,target.preceding,options,null)
-     dictionary.spellingFor(target.word,snapshot.language,target.preceding,manual.keys,advice)
-    }else emptyList()
+     dictionary.spellingResult(target.word,snapshot.language,target.preceding,manual.keys+options.personal,advice,
+       snapshot.before.takeLast(-target.endFromCursor)+snapshot.after)
+    }else SpellingResult.NONE
     handler.post{if(alive&&ticket==suggestionTicket&&generation==session&&snapshot==candidateContext()){
      lastCandidateRender=renderKey
      scheduleSpelling(snapshot,errors)
@@ -574,71 +674,110 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   worker.execute{
    if(ticket!=suggestionTicket||generation!=session)return@execute
    val advice=t9Advice(dict,word,language,preceding,options,tail)
-   val spelling=if(checkSpelling)dict.spellingFor(word,language,preceding,manual.keys,advice)else emptyList()
+   val spelling=if(checkSpelling)dict.spellingResult(word,language,preceding,manual.keys+options.personal,advice,
+    snapshot.after.drop(suffix.length))else SpellingResult.NONE
    val automatic=if(canRewrite)manual[word]?.takeIf{it.isNotBlank()}?:advice.automatic?.takeIf{options.enabled}else null
-   val words=if(spelling.isNotEmpty())spelling else if(predict)dict.suggestionsFor(word,language,manual.keys,preceding,advice)else emptyList()
-   val emoji=if(predict&&spelling.isEmpty()&&automatic==null && CorrectionPolicy.plainToken(context))EmojiKeywordsCache.get(this).suggest(word)?.let{icon->prefs.getString("tone_$icon",icon)}else null
+   val words=if(spelling.misspelled)spelling.alternatives else if(predict)dict.suggestionsFor(word,language,manual.keys,preceding,advice)else emptyList()
+   val emoji=if(predict&&!spelling.misspelled&&automatic==null && CorrectionPolicy.plainToken(context))EmojiKeywordsCache.get(this).suggest(word)?.let{icon->prefs.getString("tone_$icon",icon)}else null
    val alternatives=(listOfNotNull(automatic)+words).filter{it!=word}.distinct()
-   val result=if(!predict&&spelling.isEmpty())emptyList()
+   val result=if(!predict&&spelling.alternatives.isEmpty())emptyList()
     else if(emoji!=null)listOf(word)+alternatives.take(1)+emoji
     else listOf(word)+alternatives.take(2)
    handler.post{if(alive&&ticket==suggestionTicket&&generation==session&&snapshot==candidateContext()){
     lastCandidateRender=renderKey
     preparedAdvice=advice
-    panel.setCandidates(result,misspelled=spelling.isNotEmpty(),snapshot=snapshot,
+    panel.setCandidates(result,misspelled=spelling.misspelled,snapshot=snapshot,
      automatic=automatic,canSave=word !in manual && !options.personal.contains(ContextLanguageModel.normalize(word)) &&
-       PersonalWords.allowed(word) && (spelling.isNotEmpty() || automatic!=null))
+       PersonalWords.allowed(word) && (spelling.misspelled || automatic!=null))
     scheduleSpelling(snapshot,spelling)
    }}
   }
  }
- private fun scheduleSpelling(snapshot:CandidateContext,alternatives:List<String>){
+ private fun scheduleSpelling(snapshot:CandidateContext,result:SpellingResult){
   spellingRefreshTask?.let{handler.removeCallbacks(it)}
-  val task=Runnable{spellingRefreshTask=null;if(alive)applySpelling(snapshot,alternatives)}
+  val task=Runnable{
+   spellingRefreshTask=null
+   if(alive)SpellingTarget.at(snapshot.before,snapshot.after)?.let{styleWord(snapshot,it,result,snapshot.language)}
+  }
   spellingRefreshTask=task
-  // Keep editor restyling out of a continuous burst of key commits.
   handler.postDelayed(task,72)
  }
- /** Restyles only the current word, preserving its exact text and cursor. */
  internal fun applySpelling(snapshot:CandidateContext,alternatives:List<String>){
-  if(!alive||!prose||privateField||spellingEdit||gestureBusy||voiceActive||snapshot!=candidateContext()||!snapshot.selected.isNullOrEmpty())return
-  val signature=snapshot to alternatives;if(signature==lastSpelling)return
   val target=SpellingTarget.at(snapshot.before,snapshot.after)?:return
+  styleWord(snapshot,target,SpellingResult.fromSuggestions(alternatives),snapshot.language)
+ }
+ private fun styleWord(snapshot:CandidateContext,target:SpellingTarget,review:SpellingResult,language:String) {
+  if(!alive || !prose || privateField || spellingEdit || gestureBusy || voiceActive ||
+     !snapshot.selected.isNullOrEmpty() || snapshot.session!=session || snapshot.language!=lang)return
+  val cursor=snapshot.cursor?:(selectedStart to selectedEnd)
+  if(cursor.first<snapshot.before.length || cursor.first!=cursor.second)return
+  val start=cursor.second+target.startFromCursor
+  val end=cursor.second+target.endFromCursor
   val word=target.word
-  val cursor=snapshot.cursor?: (selectedStart to selectedEnd)
-  if(cursor.first<0||cursor.first!=cursor.second)return
-  val start=cursor.second+target.startFromCursor;val end=cursor.second+target.endFromCursor;if(start<0)return
-  val errors=if(prefs.getBoolean("spellcheck",true))alternatives else emptyList()
-  if(errors.isEmpty()&&decoratedWordStart!=start){lastSpelling=signature;return}
+  if(start<0 || end-start!=word.length || word.length !in 1..32)return
+  val result=if(prefs.getBoolean("spellcheck",true))review else SpellingResult.NONE
+  val owned=recentMarks[start]
+  if(!result.misspelled && owned==null)return
+  if(snapshot!=candidateContext())return
   val ic=currentInputConnection?:return
-  val styled=android.text.SpannableString(word)
-  // Preserve user character formatting (e.g. a bold title in a notes editor).
-  val left=ic.getTextBeforeCursor(-target.startFromCursor,InputConnection.GET_TEXT_WITH_STYLES)?:snapshot.before.takeLast(-target.startFromCursor)
-  val right=if(target.endFromCursor>0)ic.getTextAfterCursor(target.endFromCursor,InputConnection.GET_TEXT_WITH_STYLES)?:snapshot.after.take(target.endFromCursor)else ""
+  val left=ic.getTextBeforeCursor(-target.startFromCursor,InputConnection.GET_TEXT_WITH_STYLES)?:return
+  val right=if(target.endFromCursor>0)ic.getTextAfterCursor(target.endFromCursor,InputConnection.GET_TEXT_WITH_STYLES)?:return else ""
   val source=android.text.SpannableStringBuilder().append(left).append(right)
-  val from=left.length+target.startFromCursor;val until=left.length+target.endFromCursor
-  if(from<0||until>source.length||source.subSequence(from,until).toString()!=word)return
-  source.getSpans(from,until,android.text.style.CharacterStyle::class.java).forEach{span->
+  val from=left.length+target.startFromCursor
+  val until=left.length+target.endFromCursor
+  if(from<0 || until>source.length || source.subSequence(from,until).toString()!=word)return
+  val styled=android.text.SpannableString(word)
+  var cleanOld=false
+  var exact=false
+  for(span in source.getSpans(from,until,android.text.style.CharacterStyle::class.java)){
    val flags=source.getSpanFlags(span)
-   if(span is android.text.style.ClickableSpan || span is android.text.style.ReplacementSpan)return
-   if(span !is android.text.style.SuggestionSpan&&flags and android.text.Spanned.SPAN_COMPOSING==0){
-    styled.setSpan(span,(source.getSpanStart(span)-from).coerceAtLeast(0),(source.getSpanEnd(span)-from).coerceAtMost(word.length),flags)
+   if(span is android.text.style.ClickableSpan || span is android.text.style.ReplacementSpan ||
+      flags and android.text.Spanned.SPAN_COMPOSING!=0)return
+   val a=source.getSpanStart(span)-from
+   val b=source.getSpanEnd(span)-from
+   if(span is android.text.style.SuggestionSpan){
+    if(span.localeObject?.language==language && span.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED!=0){
+     if(a==0 && b==word.length && span.suggestions.toList()==result.alternatives)exact=true
+     cleanOld=true
+    }
+    continue
    }
+   if(a<0 || b>word.length)return
+   if(b>a)styled.setSpan(span,a,b,flags)
   }
-  if(errors.isNotEmpty())styled.setSpan(android.text.style.SuggestionSpan(this,Locale(lang),errors.toTypedArray(),android.text.style.SuggestionSpan.FLAG_MISSPELLED or android.text.style.SuggestionSpan.FLAG_EASY_CORRECT,null),0,word.length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+  if(!result.misspelled && !cleanOld){recentMarks.remove(start);return}
+  if(result.misspelled && exact && owned==(word to result))return
+  val signature=SpellingSignature(snapshot,start,result)
+  if(signature==lastSpelling)return
+  if(result.misspelled){
+   val flags=android.text.style.SuggestionSpan.FLAG_MISSPELLED or
+       (if(result.alternatives.isEmpty())0 else android.text.style.SuggestionSpan.FLAG_EASY_CORRECT)
+   styled.setSpan(android.text.style.SuggestionSpan(this,Locale(language),result.alternatives.toTypedArray(),flags,null),
+     0,word.length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+  }
+  if(snapshot!=candidateContext())return
   spellingEdit=true
   try{
    ic.beginBatchEdit()
-   // commitText consumes just this temporary region; no composing range survives.
-   val region=ic.setComposingRegion(start,end)
-   // Some custom editors support selection/commit but reject composing regions.
-   if(region||ic.setSelection(start,end)){
-    // Explicit removal also removes old SuggestionSpans; replacing equal text can retain them.
-    val cleared=ic.commitText("",1)
-    val restored=cleared && ic.commitText(styled,1)
-    if(cleared && !restored)ic.commitText(word,1)
-    ic.finishComposingText();ic.setSelection(cursor.second,cursor.second)
-    if(restored){decoratedWordStart=if(errors.isEmpty())null else start;lastSpelling=signature}
+   // A single replacement adds styling without ever deleting the user's word.
+   // An exact existing SuggestionSpan can survive replacing identical text.
+   val restored=if(Build.VERSION.SDK_INT>=34 && !cleanOld){
+    ic.replaceText(start,end,styled,1,null)
+   }else if(ic.setComposingRegion(start,end) || ic.setSelection(start,end)){
+    val reset=cleanOld && owned!=null
+    val ready=!reset || ic.commitText("",1)
+    val sent=ready && ic.commitText(styled,1)
+    if(reset && ready && !sent)ic.commitText(word,1)
+    ic.finishComposingText()
+    sent
+   }else false
+   ic.setSelection(cursor.second,cursor.second)
+   if(restored){
+    if(result.misspelled){
+     recentMarks[start]=word to result
+     if(recentMarks.size>12)recentMarks.remove(recentMarks.keys.first())
+    }else recentMarks.remove(start)
+    lastSpelling=signature
    }
   }finally{ic.endBatchEdit();spellingEdit=false}
  }

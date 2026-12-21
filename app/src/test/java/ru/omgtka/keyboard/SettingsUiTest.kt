@@ -20,7 +20,7 @@ class SettingsUiTest {
  @After fun close(){controller.pause().stop().destroy()}
  private fun descendants(view:View):List<View> = listOf(view)+if(view is ViewGroup)(0 until view.childCount).flatMap{descendants(view.getChildAt(it))}else emptyList()
  @Test fun allExistingInputSwitchesRemainAccessibleAndPersist(){
-  val switches=mapOf("Полупрозрачный фон" to ("glass" to true),"Тактильный отклик" to ("haptic" to true),"Звук нажатий" to ("sound" to false),"Просмотр символа" to ("popup" to true),"Подсказки слов" to ("suggestions" to true),"Проверка орфографии" to ("spellcheck" to true),"Коды и автозаполнение" to ("inline_autofill" to true),"Исправлять раскладку" to ("layoutCorrection" to true),"Автозамена" to ("autocorrect" to true),"Автопрописные" to ("caps" to true),"Быстрая точка" to ("period" to true))
+  val switches=mapOf("Полупрозрачный фон" to ("glass" to true),"Тактильный отклик" to ("haptic" to true),"Звук нажатий" to ("sound" to false),"Просмотр символа" to ("popup" to true),"Подсказки слов" to ("suggestions" to true),"Проверка орфографии" to ("spellcheck" to true),"Коды и автозаполнение" to ("inline_autofill" to true),"Исправлять раскладку" to ("layoutCorrection" to true),"Автозамена" to ("autocorrect" to true),"Автопрописные" to ("caps" to true),"Быстрая точка" to ("period" to true),"Умные пробелы" to ("smartSpacing" to true))
   for((label,setting)in switches){val row=descendants(activity.box).first{it.contentDescription==label};val info=row.createAccessibilityNodeInfo();assertTrue(label,info.isCheckable);assertEquals(label,setting.second,info.isChecked);row.performClick();assertEquals(label,!setting.second,activity.prefs.getBoolean(setting.first,setting.second))}
  }
  @Test fun trialFieldDoesNotStartKeyboardOrPersistUserInput(){
