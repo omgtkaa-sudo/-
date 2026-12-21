@@ -171,23 +171,33 @@ class DeviceTestRunner:Instrumentation(){
   expect(prefix+word)
   check(main{editor().selectionStart==editor().length() && editor().selectionEnd==editor().length()})
  }
- // Replay real touch coordinates with the original event times. Synchronous
- // injection into an emulator can spend more than 350 ms waiting for one frame.
+ // A slow emulator can spend more than 350 ms on a single frame. Give its
+ // replay a fresh time range that cannot overlap the preceding tap. On a
+ // physical phone use the actual contact times and wait between the taps.
  private fun spacePair(intervalMs:Long) {
   require(intervalMs in 70L..900L)
   val p=point("space")
-  val first=SystemClock.uptimeMillis()-intervalMs-36
-  for(down in listOf(first,first+intervalMs)) {
+  if(avd)SystemClock.sleep(intervalMs+36)
+  val first=SystemClock.uptimeMillis()-(if(avd)intervalMs+36 else 0L)
+  val contacts=LongArray(2)
+  for(index in 0..1) {
+   val scheduled=if(index==0)first else contacts[0]+intervalMs
+   val remaining=scheduled-SystemClock.uptimeMillis()
+   if(remaining>0)SystemClock.sleep(remaining)
    for(action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)){
+    if(!avd && action==MotionEvent.ACTION_UP)SystemClock.sleep(24)
     checkTouch()
-    val time=if(action==MotionEvent.ACTION_DOWN)down else down+36
-    val event=MotionEvent.obtain(down,time,action,p.first,p.second,0)
+    val time=if(!avd)SystemClock.uptimeMillis() else if(action==MotionEvent.ACTION_DOWN)scheduled else scheduled+36
+    if(action==MotionEvent.ACTION_DOWN)contacts[index]=time
+    val event=MotionEvent.obtain(contacts[index],time,action,p.first,p.second,0)
     event.source=InputDevice.SOURCE_TOUCHSCREEN
-    try{check(automation.injectInputEvent(event,!avd || action==MotionEvent.ACTION_UP)){"Pair injection failed"}}finally{event.recycle()}
+    try{check(automation.injectInputEvent(event,!avd || action==MotionEvent.ACTION_UP)){"Pair injection failed at $index / $action"}}finally{event.recycle()}
    }
   }
   waitForIdleSync()
-  sendStatus(0,Bundle().apply{putString("contactIntervalMs",intervalMs.toString())})
+  val actual=contacts[1]-contacts[0]
+  sendStatus(0,Bundle().apply{putString("contactIntervalMs",actual.toString())})
+  check((actual<350L)==(intervalMs<350L)){"Missed contact interval $intervalMs, measured $actual"}
  }
  private fun typingChecks(){
   case("D40 Visible space edges cannot activate Enter or emoji"){
