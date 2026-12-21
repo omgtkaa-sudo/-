@@ -16,6 +16,24 @@
 
 Команда `assembleRelease` создаёт неподписанный APK. Закрытый ключ отсутствует. Для установки готового выпуска используйте [подписанный файл 0.16](../releases/0.16/Keyboard-omg_tka-0.16-RuStore.apk). Не устанавливайте тестовые пакеты на основной телефон.
 
+## Проверка ввода в ветке разработки
+
+После сборки тестов используйте отдельное виртуальное устройство с выбранной клавиатурой omg_tka 3D. Устанавливайте отладочную сборку и её тесты с одинаковой подписью. Команды ниже рассчитаны на один запущенный эмулятор. Флаг `-e` перед командой ADB направляет её на эмулятор.
+
+```sh
+adb -e install -r -t app/build/outputs/apk/debug/app-debug.apk
+adb -e install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -e install -r -t deviceqa/build/outputs/apk/debug/deviceqa-debug.apk
+adb -e shell ime enable ru.omgtka.keyboard.rustore/ru.omgtka.keyboard.KeyboardService
+adb -e shell ime set ru.omgtka.keyboard.rustore/ru.omgtka.keyboard.KeyboardService
+adb -e shell am instrument -w -e cases D40,D41,D42,D43,D44,D45,D46,D47 ru.omgtka.keyboard.rustore.test/ru.omgtka.keyboard.DeviceTestRunner
+adb -e shell am instrument -w -e cases Q37,Q38,Q39,Q40 ru.omgtka.keyboard.qa/.QaRunner
+```
+
+Сценарии D40–D46 проверяют границы пробела, знаки после выбора слова, исправление и отмену, двойной пробел и заглавную после точки и Enter. Длинный абзац должен занять несколько строк в поле редактора без лишних символов перевода строки. Q37–Q40 проверяют ввод в отдельном приложении. Программа находит точку и заглавную букву через службы доступности Android и нажимает их на экране. Во время прогона оставьте тестовые поля на экране.
+
+В D47 окно клавиатуры принимает две серии касаний с заданным интервалом 45 мс. Смотрите фактические интервалы в поле `pacedResults`. Этот тест охватывает обработку событий в клавиатуре и передачу текста в редактор. Системный путь касаний дополнительно проверяют D32, D37 и Q32. Оценивать задержку на телефоне по времени программной отрисовки виртуального устройства нельзя.
+
 ## Как проверить выпуск 0.16
 
 Контрольная сумма установщика указана в [SHA256SUMS](../releases/0.16/SHA256SUMS). Команды для Linux и Windows PowerShell соответственно

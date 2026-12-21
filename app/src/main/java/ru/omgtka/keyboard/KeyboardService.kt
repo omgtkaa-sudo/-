@@ -39,6 +39,17 @@ open class KeyboardService:InputMethodService() {
   }
   return true
  }
+ private var sentenceField=false
+ private var movedCursor:Int?=null
+ private var pendingCaseSync=false
+ private var manualCase=false
+ // Only a gap inserted by choosing a candidate is disposable. Match the live editor before replacing it.
+ private data class CandidateGap(val cursor:Int,val left:String,val right:String)
+ private var candidateGap:CandidateGap?=null
+ private var lastSpace:CandidateGap?=null
+ private fun CandidateGap.matches(s:CandidateContext)=s.end()==cursor &&
+     s.before.endsWith(left) && s.after.take(24)==right
+
  var inputLayout=InputLayout()
  var glassActive=false;private set
  private var materialWindowManager:WindowManager?=null
@@ -46,8 +57,8 @@ open class KeyboardService:InputMethodService() {
  var lang="ru";var layer=0;var shift=0;var privateField=false;var prose=true
  private var inputRevision=0
  private sealed interface InputAction {
-  data class Tap(val value:String,val shiftRevision:Int):InputAction
-  data class Swipe(val trace:List<Char>,val samples:List<GesturePoint>?,val layout:GestureLayout?,val language:String,val caps:Int):InputAction
+  data class Tap(val value:String,val shiftRevision:Int,val contactTime:Long):InputAction
+  data class Swipe(val trace:List<Char>,val samples:List<GesturePoint>?,val layout:GestureLayout?,val language:String,val caps:Int,val shiftRevision:Int):InputAction
   data class Emoji(val value:String):InputAction
  }
  private val inputQueue=java.util.ArrayDeque<InputAction>()
@@ -64,7 +75,7 @@ open class KeyboardService:InputMethodService() {
   drainScheduled=true
   handler.post { drainScheduled=false;if(gestureBusy||!alive)return@post
    when(val action=inputQueue.pollFirst()){
-    is InputAction.Tap->performKey(action.value,action.shiftRevision==shiftRevision)
+    is InputAction.Tap->performKey(action.value,action.shiftRevision==shiftRevision,action.contactTime)
     is InputAction.Swipe->startGesture(action)
     is InputAction.Emoji->insertEmojiNow(action.value)
     null->return@post
@@ -92,10 +103,10 @@ open class KeyboardService:InputMethodService() {
  private fun cancelSpelling(){spellingRefreshTask?.let{handler.removeCallbacks(it)};spellingRefreshTask=null;lastSpelling=null;decoratedWordStart=null}
  private var doubleSpaceTime=-1000L;private var correction:Correction?=null;private var lastShiftTime=-1000L
  private data class Correction(val original:CharSequence,val replacement:String,val end:Int,val boundary:String=" ",val suffix:String="",val left:String="",val offerUndo:Boolean=false)
- private data class Rejected(val word:String,val end:Int,val boundary:String)
+ private data class Rejected(val word:String,val end:Int)
  private var rejected:Rejected?=null
  private var layoutTail:String?=null
- private fun forgetCorrections(){correction=null;rejected=null;layoutTail=null;lastCandidateRender=null;preparedAdvice=null}
+ private fun forgetCorrections(){lastSpace=null;candidateGap=null;movedCursor=null;correction=null;rejected=null;layoutTail=null;lastCandidateRender=null;preparedAdvice=null}
  override fun onCreate(){super.onCreate();current=this;
   if(Build.VERSION.SDK_INT>=31)runCatching{val wm=getSystemService(WindowManager::class.java);wm.addCrossWindowBlurEnabledListener(mainExecutor,blurListener);materialWindowManager=wm}
 lang=prefs.getString("language","ru")?:"ru";worker.execute{
@@ -117,9 +128,16 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   inputLayout=InputLayout.from(type,locale?.let{java.text.DecimalFormatSymbols.getInstance(it).decimalSeparator.toString()}?:".")
   lang=if((info?.imeOptions?:0) and EditorInfo.IME_FLAG_FORCE_ASCII!=0)"en" else prefs.getString("language","ru")?:"ru"
   privateField=(cls==InputType.TYPE_CLASS_TEXT && variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) || (cls==InputType.TYPE_CLASS_NUMBER && variation==InputType.TYPE_NUMBER_VARIATION_PASSWORD) || ((info?.imeOptions?:0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING!=0)
-  prose=cls==InputType.TYPE_CLASS_TEXT && variation !in listOf(InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,InputType.TYPE_TEXT_VARIATION_URI,InputType.TYPE_TEXT_VARIATION_PERSON_NAME,InputType.TYPE_TEXT_VARIATION_FILTER) && !privateField && type and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS==0
+  val normalText=cls==InputType.TYPE_CLASS_TEXT && variation !in listOf(
+    InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+    InputType.TYPE_TEXT_VARIATION_URI,InputType.TYPE_TEXT_VARIATION_PERSON_NAME,InputType.TYPE_TEXT_VARIATION_FILTER
+  ) && !privateField
+  prose=normalText && type and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS==0
+  sentenceField=normalText && (prose || type and (InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE)!=0)
+  manualCase=false;pendingCaseSync=false
   if(cls==InputType.TYPE_CLASS_NUMBER||cls==InputType.TYPE_CLASS_PHONE||cls==InputType.TYPE_CLASS_DATETIME)layer=1
-  shift=if(prose&&prefs.getBoolean("caps",true)&&TextUnits.sentenceStart(before()))1 else 0
+  shift=0
+  autoShift()
  }
  override fun onStartInputView(info:EditorInfo?,restarting:Boolean){super.onStartInputView(info,restarting);if(::panel.isInitialized){panel.showKeys();refresh();panel.post{configureMaterial()}};window?.window?.apply{navigationBarColor=if(dark())Color.rgb(35,35,39)else Color.rgb(224,225,230);decorView.systemUiVisibility=if(dark())0 else View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR}}
  override fun onFinishInput(){clearInlineAutofill();cancelSpelling();cancelPipeline();cancelVoice();session++;suggestionTicket++;forgetCorrections();if(::panel.isInitialized){panel.cancelGesture();panel.forgetCandidates()};super.onFinishInput()}
@@ -127,8 +145,17 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  override fun onUpdateSelection(oldSelStart:Int,oldSelEnd:Int,newSelStart:Int,newSelEnd:Int,candidatesStart:Int,candidatesEnd:Int){super.onUpdateSelection(oldSelStart,oldSelEnd,newSelStart,newSelEnd,candidatesStart,candidatesEnd);selectedStart=newSelStart;selectedEnd=newSelEnd
   // A delayed callback from the previous character may arrive after an edit.
   // Validate the live context on undo, and eagerly discard on a selection.
-  if(newSelStart!=newSelEnd){correction=null;rejected=null;layoutTail=null}
-  else{
+  if(newSelStart!=newSelEnd){
+   correction=null;rejected=null;layoutTail=null;candidateGap=null;lastSpace=null
+  }else if(!spellingEdit && newSelEnd>=0 && (newSelEnd!=oldSelEnd || oldSelStart!=oldSelEnd)){
+   pendingCaseSync=true
+   if(newSelEnd<oldSelEnd){
+    movedCursor=newSelEnd
+    doubleSpaceTime=-1000L
+   }
+   candidateGap?.let{if(oldSelEnd==it.cursor && newSelEnd!=it.cursor)candidateGap=null}
+  }
+  if(newSelStart==newSelEnd){
    correction?.let{if(oldSelEnd==it.end && newSelEnd!=it.end)correction=null}
    rejected?.let{if(oldSelEnd==it.end && newSelEnd!=it.end)rejected=null}
   }
@@ -164,22 +191,25 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  fun haptic(){if(prefs.getBoolean("haptic",true)&&::panel.isInitialized)panel.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)}
  fun refresh(){if(!alive)return;if(!prefs.getBoolean("inline_autofill",true))clearInlineAutofill();if(::panel.isInitialized){panel.updateKeys();refreshCandidates()}}
  fun enterLabel():String=when((currentInputEditorInfo?.imeOptions?:0) and EditorInfo.IME_MASK_ACTION){EditorInfo.IME_ACTION_SEARCH->"Поиск";EditorInfo.IME_ACTION_SEND->"Отпр.";EditorInfo.IME_ACTION_NEXT->"Далее";EditorInfo.IME_ACTION_DONE->"Готово";EditorInfo.IME_ACTION_GO->"Перейти";else->"↵"}
- fun key(value:String){
+ fun key(value:String)=keyAt(value,SystemClock.uptimeMillis())
+ // Use contact time for double taps even if a slow editor or swipe delays the commit.
+ internal fun keyAt(value:String,contactTime:Long){
   if(value.isEmpty())return
   if(voiceActive&&value!=KeyboardModel.VOICE){cancelVoice();refresh()}
-  if(value in listOf(KeyboardModel.SHIFT,KeyboardModel.LAYER,KeyboardModel.SYMBOL,KeyboardModel.LANGUAGE)){performKey(value);return}
+  if(value in listOf(KeyboardModel.SHIFT,KeyboardModel.LAYER,KeyboardModel.SYMBOL,KeyboardModel.LANGUAGE)){performKey(value,contactTime=contactTime);return}
   if(gestureBusy||drainScheduled||inputQueue.isNotEmpty()){
-   enqueue(InputAction.Tap(value,shiftRevision))
-   if(value.length==1&&shift==1){shift=0;panel.updateKeys()}
+   val letter=value.singleOrNull()?.isLetter()==true
+   enqueue(InputAction.Tap(if(letter && shift>0)value.uppercase() else value,shiftRevision,contactTime))
+   if(letter && shift==1){shift=0;panel.updateKeys()}
    return
   }
-  performKey(value)
+  performKey(value,contactTime=contactTime)
  }
- private fun performKey(value:String,updateShift:Boolean=true){inputRevision++;val ic=currentInputConnection?:return
-  if(value!=KeyboardModel.SPACE)doubleSpaceTime=-1000L
+ private fun performKey(value:String,updateShift:Boolean=true,contactTime:Long){inputRevision++;val ic=currentInputConnection?:return
+  if(value!=KeyboardModel.SPACE && value!=" "){doubleSpaceTime=-1000L;lastSpace=null}
   if(value!=KeyboardModel.SHIFT)lastShiftTime=-1000L
   when(value){
-   KeyboardModel.SHIFT->{shiftRevision++;val now=SystemClock.uptimeMillis();shift=if(now-lastShiftTime<280)2 else if(shift==0)1 else 0;lastShiftTime=now;panel.updateKeys();return}
+   KeyboardModel.SHIFT->{manualCase=true;shiftRevision++;val now=contactTime;shift=if(now-lastShiftTime in 0L until 280L)2 else if(shift==0)1 else 0;lastShiftTime=now;panel.updateKeys();return}
    KeyboardModel.LAYER->{layer=if(layer==0)1 else 0;refresh();return}
    KeyboardModel.SYMBOL->{layer=if(layer==1)2 else 1;refresh();return}
    KeyboardModel.LANGUAGE->{forgetCorrections();ic.finishComposingText();lang=if(lang=="ru")"en" else "ru";prefs.edit().putString("language",lang).apply();layer=0;refresh();return}
@@ -190,18 +220,45 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
    KeyboardModel.ENTER->{gestureCommit=null;val info=currentInputEditorInfo;val options=info?.imeOptions?:0;val action=options and EditorInfo.IME_MASK_ACTION
     if(options and EditorInfo.IME_FLAG_NO_ENTER_ACTION==0 && action !in listOf(EditorInfo.IME_ACTION_NONE,EditorInfo.IME_ACTION_UNSPECIFIED)){
      forgetCorrections();ic.performEditorAction(action)
-    }else commitWordBoundary("\n")
-    if(updateShift)autoShift();refresh();return}
-   KeyboardModel.SPACE->{gestureCommit=null;space(updateShift);return}
+     if(updateShift)autoShift()
+    }else{
+     commitWordBoundary("\n")
+     if(sentenceField)layer=0
+     if(updateShift)autoShift("\n")
+    }
+    refresh();return}
+   KeyboardModel.SPACE->{gestureCommit=null;space(updateShift,contactTime);return}
   }
-  if(value==" "){gestureCommit=null;space(updateShift);return}
-  if(value.length==1&&value[0] in ".,!?;:…"){gestureCommit=null;commitWordBoundary(value);if(updateShift)autoShift();refresh();return}
+  if(value==" "){gestureCommit=null;space(updateShift,contactTime);return}
+  if(value.length==1 && value[0] in ".,!?;:…"){
+   gestureCommit=null
+   val s=if(sentenceField)candidateContext()else null
+   commitWordBoundary(value,s)
+   if(updateShift)autoShift(s?.let { it.before.takeLast(128)+value })
+   refresh()
+   return
+  }
   val gesture=gestureCommit
   if(gesture!=null&&value.firstOrNull()?.isLetterOrDigit()==true&&before(512)==gesture.tail&&after(512)==gesture.after)ic.commitText(" ",1)
   gestureCommit=null
-  correction=null;rejected=null;ic.commitText(value,1);if(updateShift&&shift==1)shift=0;panel.updateKeys();refreshCandidates()
+  candidateGap=null
+  movedCursor=null
+  correction=null
+  rejected=null
+  val letter=value.singleOrNull()?.isLetter()==true
+  val typed=if(updateShift && shift>0 && letter)value.uppercase() else value
+  if(ic.commitText(typed,1) && updateShift && shift!=2){
+   if(value.length==1 && value[0] in "«»“”„‘’\"'()[]{}")autoShift()
+   else { shift=0;manualCase=false }
+  }
+  panel.updateKeys()
+  refreshCandidates()
  }
- private fun autoShift(){if(shift!=2)shift=if(prose&&prefs.getBoolean("caps",true)&&TextUnits.sentenceStart(before()))1 else 0}
+ private fun autoShift(context:String?=null) {
+  manualCase=false
+  if(shift==2)return
+  shift=if(sentenceField && prefs.getBoolean("caps",true) && TextUnits.sentenceStart(context?:before()))1 else 0
+ }
  private fun CandidateContext.end():Int? {
   if(!selected.isNullOrEmpty())return null
   val range=cursor ?: (selectedStart to selectedEnd)
@@ -228,7 +285,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   if(!replaceTail(ic,c.replacement+c.boundary,restored))return false
   correction=null
   layoutTail=null
-  rejected=if(keepBoundary)null else Rejected(c.original.toString(),c.end-c.replacement.length-c.boundary.length+c.original.length,c.boundary)
+  rejected=if(keepBoundary)null else Rejected(c.original.toString(),c.end-c.replacement.length-c.boundary.length+c.original.length)
   doubleSpaceTime=-1000L
   return true
  }
@@ -237,6 +294,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   refresh()
  }
  fun delete(updateShift:Boolean=true){
+  candidateGap=null;movedCursor=null
   inputRevision++
   val ic=currentInputConnection?:return
   val gesture=gestureCommit
@@ -261,25 +319,41 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   if(updateShift)autoShift()
   refresh()
  }
- private fun space(updateShift:Boolean=true){
+ private fun space(updateShift:Boolean,now:Long){
   val ic=currentInputConnection?:return
-  val now=SystemClock.uptimeMillis()
-  if(prose && !privateField){
-   val s=candidateContext()
-   if(prefs.getBoolean("period",true) && now-doubleSpaceTime<350 && s.end()!=null &&
+  val s=if(sentenceField && !privateField)candidateContext()else null
+  var prefix=s?.before?.takeLast(128)
+  if(prose && s!=null){
+   if(candidateGap?.matches(s)==true){
+    // Confirm the suggested space once, and allow a second tap to insert a period.
+    lastSpace=candidateGap
+    candidateGap=null
+    doubleSpaceTime=now
+   }else if(prefs.getBoolean("period",true) && now-doubleSpaceTime in 0L until 350L && lastSpace?.matches(s)==true &&
       s.before.endsWith(" ") && s.before.getOrNull(s.before.lastIndex-1)?.isLetterOrDigit()==true){
     val previous=correction?.takeIf{it.matches(s)}
     if(replaceTail(ic," ",". ")){
+     prefix=". "
      correction=previous?.copy(end=previous.end+1,boundary=". ")
     }
-    rejected=null;layoutTail=null;doubleSpaceTime=-1000L
+    rejected=null;layoutTail=null;doubleSpaceTime=-1000L;lastSpace=null
    }else{
-    commitWordBoundary(" ",s);doubleSpaceTime=now
+    val end=s.end()
+    commitWordBoundary(" ",s)
+    // Only allow a second tap to modify the space this keyboard just inserted.
+    val applied=correction
+    lastSpace=when {
+     applied!=null -> CandidateGap(applied.end,(applied.left+applied.replacement+" ").takeLast(48),applied.suffix)
+     end!=null -> CandidateGap(end+1,(s.before.takeLast(47)+" "),s.after.take(24))
+     else -> null
+    }
+    doubleSpaceTime=now
    }
   }else{
    ic.commitText(" ",1);forgetCorrections()
   }
-  if(updateShift)autoShift()
+  if(prefix!=null && layer!=0 && prefix.trimEnd().lastOrNull()?.let { it in ".,!?;:…»”)]}" }==true)layer=0
+  if(updateShift)autoShift(prefix?.plus(" "))
   refresh()
  }
 
@@ -329,18 +403,21 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   }
   return dict?.advice(word,language,before,options.level,options.layout)?:CommonCorrections.lookup(assets,word,language,before)
  }
- private fun rejectedAt(word:String,at:Int?,boundary:String?=null)=rejected?.let {
-  it.word==word && it.end==at && (boundary==null || boundary==it.boundary || boundary==" " || it.boundary==" ")
- }==true
+ private fun rejectedAt(word:String,at:Int?)=rejected?.let { it.word==word && it.end==at }==true
+ private fun CandidateContext.editingEarlierWord()=movedCursor!=null && movedCursor==end() && after.isNotEmpty()
 
  private fun commitWordBoundary(boundary:String,snapshot:CandidateContext?=null){
   val ic=currentInputConnection?:return
   val s=if(prose && !privateField)snapshot?:candidateContext() else null
   val end=s?.end()
   val word=s?.let{TextUnits.wordBefore(it.before)}.orEmpty()
-  val skip=rejectedAt(word,end,boundary)
+  val skip=rejectedAt(word,end) || s?.editingEarlierWord()==true
+  movedCursor=null
+  val gap=candidateGap
+  candidateGap=null
   val tail=layoutTail
   correction=null;rejected=null;layoutTail=null
+  if(boundary!=" " && s!=null && gap?.matches(s)==true && replaceTail(ic," ",boundary))return
   if(s==null || end==null || word.isEmpty() || word.length>end || !s.canComplete() || skip) {
    ic.commitText(boundary,1)
    return
@@ -381,9 +458,10 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val old=styled?.first?:original
   val fresh=styled?.second?:leading+chosen+gap
   correction=null;rejected=null;layoutTail=null
+  candidateGap=null;movedCursor=null;doubleSpaceTime=-1000L
   // Keep the user's original in place when they explicitly choose it.
   if(chosen==original && suffix.isEmpty() && consumeSpace==0){
-   if(gap.isNotEmpty())ic.commitText(gap,1)
+   if(gap.isNotEmpty() && !ic.commitText(gap,1))return
   }else if(suffix.isEmpty()&&consumeSpace==0 && original.isNotEmpty()) {
    if(!replaceTail(ic,old,fresh))return
   }else{
@@ -396,6 +474,10 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
      return
     }
    }finally{ic.endBatchEdit()}
+  }
+  if(gap==" " && consumeSpace==0){
+   val left=(previous.dropLast(prefix.length)+leading+chosen+gap).takeLast(48)
+   candidateGap=CandidateGap(end-prefix.length+leading.length+chosen.length+1,left,following.drop(suffix.length).take(24))
   }
   if(original.isNotEmpty()&&original!=chosen&&gap==" " && leading.isEmpty()){
    correction=Correction(old,chosen,end-prefix.length+chosen.length+1,
@@ -428,8 +510,17 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  }
  private fun collectCandidates(ticket:Int,generation:Int){
   if(!alive||ticket!=suggestionTicket||generation!=session||!::panel.isInitialized || gestureBusy)return
-  if(!prose||privateField){panel.setCandidates(emptyList());return}
-  val snapshot=candidateContext()
+  val current=if(prose && !privateField)candidateContext()else null
+  if(pendingCaseSync && sentenceField && !manualCase && !privateField &&
+      selectedStart==selectedEnd && inputQueue.isEmpty() && !drainScheduled){
+   // A paste, app-side edit, or cursor move can change the next letter's case.
+   // Reuse the live surrounding text, never the offset of a delayed callback.
+   val old=shift
+   autoShift(current?.before)
+   if(shift!=old)panel.updateKeys()
+  }
+  pendingCaseSync=false
+  val snapshot=current?:run{panel.setCandidates(emptyList());return}
   val context=snapshot.before
   val prefix=TextUnits.wordBefore(context)
   val predict=prefs.getBoolean("suggestions",true)
@@ -471,7 +562,8 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val preceding=context.dropLast(prefix.length)
   val language=lang
   val dict=dictionary
-  val canRewrite=suffix.isEmpty() && snapshot.canComplete() && CorrectionPolicy.plainToken(context) && !rejectedAt(word,snapshot.end())
+  val canRewrite=suffix.isEmpty() && snapshot.canComplete() && !snapshot.editingEarlierWord() &&
+      CorrectionPolicy.plainToken(context) && !rejectedAt(word,snapshot.end())
   if(dict==null){
    val quick=t9Advice(null,word,language,preceding,options,tail)
    val automatic=if(canRewrite)manual[word]?.takeIf{it.isNotBlank()}?:quick.automatic?.takeIf{options.enabled}else null
@@ -551,7 +643,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   }finally{ic.endBatchEdit();spellingEdit=false}
  }
  fun swipe(trace:List<Char>,samples:List<GesturePoint>?=null,layout:GestureLayout?=null){
-  val action=InputAction.Swipe(trace.toList(),samples?.toList(),layout,lang,shift)
+  val action=InputAction.Swipe(trace.toList(),samples?.toList(),layout,lang,shift,shiftRevision)
   if(shift==1){shift=0;panel.updateKeys()}
   if(gestureBusy||drainScheduled||inputQueue.isNotEmpty())enqueue(action)else startGesture(action)
  }
@@ -562,7 +654,11 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  }
  private fun startGesture(action:InputAction.Swipe){
   if(privateField||!prose||action.trace.size<2){scheduleDrain();return}
-  val generation=session;val token=++pipelineToken;val contextBefore=before(512);val contextAfter=after(512);val selection=selectionStamp();val language=action.language;val caps=action.caps
+  val generation=session;val token=++pipelineToken;val contextBefore=before(512);val contextAfter=after(512);val selection=selectionStamp();val language=action.language
+  // Punctuation ahead of this gesture in the queue may have activated one-shot Shift.
+  val sameModifier=action.shiftRevision==shiftRevision
+  val caps=if(sameModifier && action.caps==0)shift else action.caps
+  if(sameModifier && shift==1){shift=0;panel.updateKeys()}
   gestureBusy=true;gestureCommit=null;forgetCorrections();panel.setCandidates(emptyList())
   worker.execute {
    val values=runCatching{val dictionary=lexicon?:LexiconCache.get(this).also{lexicon=it}
@@ -590,6 +686,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   if(dx>0){val iterator=android.icu.text.BreakIterator.getCharacterInstance();iterator.setText(right);iterator.first();var last=0;repeat(dx){val n=iterator.next();if(n>=0)last=n};target+=last}
   if(dy!=0){ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,if(dy<0)KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN));ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP,if(dy<0)KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN));return}
   if(target!=selectedEnd){ic.setSelection(anchor?:target,target);selectedStart=anchor?:target;selectedEnd=target};forgetCorrections()
+  if(anchor==null){movedCursor=target;autoShift();panel.updateKeys()}
  }
  fun openSettings(){cancelPipeline();requestHideSelf(0);startActivity(Intent(this,SetupActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))}
  override fun onFinishInputView(finishingInput:Boolean){
@@ -597,7 +694,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   super.onFinishInputView(finishingInput)
  }
  fun voice(){
-  if(gestureBusy||drainScheduled){enqueue(InputAction.Tap(KeyboardModel.VOICE,shiftRevision));return}
+  if(gestureBusy||drainScheduled){enqueue(InputAction.Tap(KeyboardModel.VOICE,shiftRevision,SystemClock.uptimeMillis()));return}
   gestureCommit=null
   if(privateField){Toast.makeText(this,"Голосовой ввод отключён в защищённом поле",Toast.LENGTH_SHORT).show();return}
   if(voiceActive){stopVoice();return}

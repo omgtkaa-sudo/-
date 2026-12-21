@@ -43,6 +43,7 @@ class QaActivity:Activity() {
 
 class QaRunner:Instrumentation() {
  lateinit var host:QaActivity; lateinit var ui:UiAutomation; lateinit var field:EditText
+ private val avd=Build.HARDWARE in setOf("ranchu","goldfish")
  val records=JSONArray(); val keyboard="ru.omgtka.keyboard.rustore"
  var step="setup";val actions=JSONArray()
  var selectedCases:List<String> = emptyList()
@@ -52,15 +53,42 @@ class QaRunner:Instrumentation() {
   runOnMainSync{try{value.set(block())}catch(t:Throwable){failure.set(t)}}
   failure.get()?.let{throw it};return value.get()
  }
- fun await(label:String,block:()->Boolean){val end=SystemClock.uptimeMillis()+6000;while(SystemClock.uptimeMillis()<end){if(block())return;SystemClock.sleep(40)};error("Timeout: $label")}
+ fun await(label:String,block:()->Boolean){val end=SystemClock.uptimeMillis()+(if(avd)24000L else 6000L);while(SystemClock.uptimeMillis()<end){if(block())return;SystemClock.sleep(40)};error("Timeout: $label")}
  fun ownHost(){check(main{host.hasWindowFocus()&&field.hasFocus()}){"Own test editor lost window focus; input stopped"}}
  fun nodes(root:AccessibilityNodeInfo?):List<AccessibilityNodeInfo> {
   if(root==null)return emptyList()
   return listOf(root)+(0 until root.childCount).flatMap{nodes(root.getChild(it))}
  }
- fun keyboardNodes():List<AccessibilityNodeInfo> = ui.windows.asSequence().filter{it.type==AccessibilityWindowInfo.TYPE_INPUT_METHOD}
-  .mapNotNull{it.root}.filter{it.packageName?.toString()==keyboard}.flatMap{nodes(it).asSequence()}.filter{it.isVisibleToUser}.toList()
- fun find(label:String):AccessibilityNodeInfo?=keyboardNodes().firstOrNull{it.isClickable&&(it.contentDescription?.toString()==label||it.text?.toString()==label)}
+ private fun keyboardWindow():AccessibilityWindowInfo? {
+  ownHost()
+  return ui.windows.firstOrNull{
+   it.type==AccessibilityWindowInfo.TYPE_INPUT_METHOD && it.root?.packageName?.toString()==keyboard
+  }
+ }
+ fun keyboardNodes():List<AccessibilityNodeInfo> =
+  nodes(keyboardWindow()?.root).filter{it.isVisibleToUser}
+ private fun checkTouch(x:Float,y:Float){
+  val window=checkNotNull(keyboardWindow()){"Test keyboard closed"}
+  val rect=Rect()
+  window.getBoundsInScreen(rect)
+  check(rect.contains(x.toInt(),y.toInt())){"Touch outside test keyboard"}
+  ownHost()
+ }
+ fun find(label:String):AccessibilityNodeInfo? {
+  val nodes=keyboardNodes()
+  fun matches(n:AccessibilityNodeInfo)=n.isClickable && (n.contentDescription?.toString()==label || n.text?.toString()==label)
+  if(label.length!=1 || !label[0].isLetter())return nodes.firstOrNull(::matches)
+  // A prediction such as "и" or "я" is also clickable. Letter taps must
+  // land in the key grid even when the prediction has the exact same label.
+  val shift=nodes.firstOrNull{it.contentDescription?.toString()=="Регистр"}?:return null
+  val shiftBounds=Rect().also{shift.getBoundsInScreen(it)}
+  return nodes.firstOrNull{node->
+   if(!matches(node))false else {
+    val rect=Rect().also{node.getBoundsInScreen(it)}
+    rect.bottom<=shiftBounds.bottom+1 && rect.bottom>shiftBounds.bottom-shiftBounds.height()*3
+   }
+  }
+ }
  fun tap(label:String){
   var node:AccessibilityNodeInfo?=null
   await("keyboard button $label"){ownHost();node=find(label);node!=null}
@@ -68,52 +96,217 @@ class QaRunner:Instrumentation() {
   check(!bounds.isEmpty){"Empty bounds for $label"}
   step="tap $label at $bounds"
   actions.put(JSONObject().put("step",step).put("hostFocus",main{host.hasWindowFocus()}).put("fieldFocus",main{field.hasFocus()}))
+  tapAt(step,bounds.exactCenterX(),bounds.exactCenterY())
+ }
+ private fun tapAt(description:String,x:Float,y:Float){
   ownHost()
+  step=description
   val down=SystemClock.uptimeMillis()
   for(action in listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP)){
-   ownHost()
-   val event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,bounds.centerX().toFloat(),bounds.centerY().toFloat(),0)
+   checkTouch(x,y)
+   val event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,y,0)
    event.source=InputDevice.SOURCE_TOUCHSCREEN
    try{check(ui.injectInputEvent(event,true))}finally{event.recycle()}
    SystemClock.sleep(40)
   }
  }
+ private fun language():String? {
+  // Both space keys use the Russian accessibility description. Read the
+  // actual rows instead, independently of case or one-letter suggestions.
+  val keys=keyboardNodes()
+  val shift=keys.firstOrNull{it.contentDescription?.toString()=="Регистр"}?:return null
+  val shiftBounds=Rect().also{shift.getBoundsInScreen(it)}
+  fun visible(letter:String)=keys.any{node->
+   if(!node.isClickable || node.contentDescription?.toString()?.equals(letter,true)!=true)false else {
+    val rect=Rect().also{node.getBoundsInScreen(it)}
+    rect.bottom<=shiftBounds.bottom+1 && rect.bottom>shiftBounds.bottom-shiftBounds.height()*3
+   }
+  }
+  return when {
+   visible("ф") && visible("ы")->"ru"
+   visible("a") && visible("w")->"en"
+   else -> null
+  }
+ }
  fun focus(next:EditText,value:CharSequence="",cursor:Int=value.length){
   field=next
-  main{check(host.hasWindowFocus());field.setText(value);field.requestFocus();field.setSelection(cursor);host.getSystemService(android.view.autofill.AutofillManager::class.java)?.cancel();(host.getSystemService(Context.INPUT_METHOD_SERVICE)as InputMethodManager).showSoftInput(field,InputMethodManager.SHOW_IMPLICIT)}
-  await("own editor focus"){main{field.hasFocus()&&host.hasWindowFocus()}}
+  val manager=host.getSystemService(Context.INPUT_METHOD_SERVICE)as InputMethodManager
+  val ascii=main{
+   check(host.hasWindowFocus()){"Lost test window"}
+   val wasCurrent=field.hasFocus() && manager.isActive(field)
+   field.setText(value)
+   check(field.requestFocus())
+   field.setSelection(cursor)
+   host.getSystemService(android.view.autofill.AutofillManager::class.java)?.cancel()
+   // Only restart a reused editor, after installing its intended cursor.
+   if(wasCurrent)manager.restartInput(field)
+   manager.showSoftInput(field,InputMethodManager.SHOW_IMPLICIT)
+   field.imeOptions and EditorInfo.IME_FLAG_FORCE_ASCII!=0
+  }
+  await("Own editor and selection"){
+   main{field.hasFocus() && host.hasWindowFocus() && manager.isActive(field) &&
+    field.selectionStart==cursor && field.selectionEnd==cursor}
+  }
+  await("Keyboard ready for test field"){
+   when{
+    next===host.number -> find("Далее")!=null && find("Регистр")==null
+    ascii -> language()=="en"
+    else -> language()!=null
+   }
+  }
   SystemClock.sleep(700)
+  ownHost()
  }
  fun text()=main{field.text.toString()}
- fun expect(value:String){await("expected '$value', actual '${text()}'"){text()==value}}
- private fun inRussianTextEditor(block:()->Unit){
-  val original=main{host.text.imeOptions to host.text.inputType}
-  fun configure(options:Int,type:Int)=main{
-   host.text.imeOptions=options
-   host.text.inputType=type
-   (host.getSystemService(Context.INPUT_METHOD_SERVICE)as InputMethodManager).restartInput(host.text)
+ fun expect(value:String){
+  try{await("Expected synthetic text '$value'"){text()==value}}
+  catch(problem:IllegalStateException){
+   // The test editor contains only fixed examples. Report lengths and the
+   // first mismatching index without ever copying a field's contents.
+   val actual=text()
+   val index=value.commonPrefixWith(actual).length
+   throw IllegalStateException("Mismatch at index $index of ${value.length}, actual length ${actual.length}",problem)
   }
+ }
+ private fun expectCursorAtEnd(value:String){
+  expect(value)
+  await("Collapsed cursor after the last character"){
+   main{field.selectionStart==value.length && field.selectionEnd==value.length}
+  }
+ }
+ private fun afterPeriod(first:String,second:String,language:String){
+  focus(host.text,first)
+  await("Alphabet ready for $language"){
+   this.language()==language && find("123")!=null &&
+    main{field.text.toString()==first && field.selectionEnd==first.length}
+  }
+  tap("123")
+  await("Symbols visible for $language"){find(".")!=null && find(if(language=="ru")"АБВ" else "ABC")!=null}
+  tap(".")
+  expect("$first.")
+  tap("Пробел")
+  expectCursorAtEnd("$first. ")
+  val initial=second.first().toString()
+  await("Capital $initial visible on $language keyboard"){
+   ownHost()
+   find(initial)!=null && find("123")!=null
+  }
+  tap(initial)
+  expect("$first. $initial")
+  second.drop(1).forEach{tap(it.toString())}
+  expectCursorAtEnd("$first. $second")
+ }
+ private fun visibleSpaceEdge(right:Boolean) {
+  var space:AccessibilityNodeInfo?=null
+  await("Visible space key"){ownHost();space=find("Пробел");space!=null}
+  val rect=Rect()
+  space!!.getBoundsInScreen(rect)
+  val inset=2f*host.resources.displayMetrics.density
+  check(rect.width()>2*inset && rect.height()>0)
+  val x=if(right)rect.right-inset else rect.left+inset
+  tapAt("space edge",x,rect.exactCenterY())
+ }
+ private fun typingChecks(){
+  case("Q37 Physical touches after a period in English and Russian editors"){
+   // Start with a distinct view. A pending initial focus event on the
+   // already focused text field can otherwise restart the IME mid-tap.
+   focus(host.number)
+   afterPeriod("Hello","World","en")
+   inRussianTextEditor { afterPeriod("Привет","Мир","ru") }
+  }
+  case("Q38 Pick a correction, then use a period and one ordinary space"){
+   inRussianTextEditor {
+    focus(host.text,"Превет")
+    tap("Привет")
+    expectCursorAtEnd("Привет ")
+    tap("123");tap(".");tap("Пробел")
+    expectCursorAtEnd("Привет. ")
+    tap("Д");tap("а")
+    expectCursorAtEnd("Привет. Да")
+   }
+  }
+  case("Q39 Space edges in an independent editor preserve the paragraph"){
+   inRussianTextEditor {
+    focus(host.text,"Вот")
+    visibleSpaceEdge(right=true)
+    expectCursorAtEnd("Вот ")
+    tap("и")
+    visibleSpaceEdge(right=false)
+    expectCursorAtEnd("Вот и ")
+    tap("я")
+    expectCursorAtEnd("Вот и я")
+   }
+  }
+  case("Q40 Russian inflections, deliberate Enter and a single capital"){
+   inRussianTextEditor(forceReturn=true) {
+    focus(host.text,"Даты рождений")
+    tap("Пробел")
+    expectCursorAtEnd("Даты рождений ")
+    focus(host.text,"Взял сменку")
+    tap("Пробел")
+    expectCursorAtEnd("Взял сменку ")
+    focus(host.text,"Первая")
+    tap("↵")
+    expectCursorAtEnd("Первая\n")
+    tap("Д");tap("а")
+    expectCursorAtEnd("Первая\nДа")
+   }
+  }
+ }
+ private fun inRussianTextEditor(forceReturn:Boolean=false,block:()->Unit){
+  val original=main{host.text.imeOptions to host.text.inputType}
+  var originalLanguage:String?=null
   var switched=false
   try{
-   configure(EditorInfo.IME_FLAG_NO_EXTRACT_UI,0x224001)
+   // Leave the forced-ASCII editor before reading the saved alphabet.
+   // The number pad cannot be mistaken for a stale English keyboard.
+   focus(host.number)
+   val action=if(forceReturn)EditorInfo.IME_ACTION_NONE else EditorInfo.IME_ACTION_UNSPECIFIED
+   main{
+    host.text.imeOptions=EditorInfo.IME_FLAG_NO_EXTRACT_UI or action
+    host.text.inputType=0x224001
+   }
    focus(host.text)
-   await("Language ready"){listOf("ф","Ф","a","A").any{find(it)!=null}}
-   if(find("ф")==null && find("Ф")==null){
-    tap("Переключить русский и английский")
+   originalLanguage=checkNotNull(language()){"No alphabet in test field"}
+   if(originalLanguage=="en"){
     switched=true
-    await("Russian ready"){find("ф")!=null || find("Ф")!=null}
+    tap("Переключить русский и английский")
+    await("Russian ready"){language()=="ru"}
    }
    block()
   }finally{
-   if(switched && main{host.hasWindowFocus()&&field.hasFocus()})tap("Переключить русский и английский")
-   configure(original.first,original.second)
+   try{
+    if(switched){
+     ownHost()
+     // Restore the actual saved alphabet, not an unconditional toggle.
+     // A failed punctuation test can still be on the symbol layer.
+     if(language()==null)focus(host.text)
+     if(language()=="ru")tap("Переключить русский и английский")
+     await("Original alphabet restored"){language()==originalLanguage}
+    }
+   }finally{
+    main{
+     host.text.imeOptions=original.first
+     host.text.inputType=original.second
+     if(host.hasWindowFocus()&&host.text.hasFocus())
+      (host.getSystemService(Context.INPUT_METHOD_SERVICE)as InputMethodManager).restartInput(host.text)
+    }
+   }
   }
  }
  fun case(name:String,block:()->Unit){
   if(selectedCases.isNotEmpty()&&selectedCases.none{name.startsWith(it)})return
   val result=JSONObject().put("case",name)
-  try{block();result.put("status","PASS")}catch(t:Throwable){result.put("status","FAIL").put("error",t.toString()).put("step",step).put("windows",JSONArray(ui.windows.map{"type=${it.type}, active=${it.isActive}, focused=${it.isFocused}, package=${it.root?.packageName}"})).put("credentialMenuVisible",ui.windows.filter{it.isActive&&it.root?.packageName?.toString()=="android"}.flatMap{nodes(it.root)}.any{it.text?.toString()=="Идентификаторы и пароли"})}
-  if(result.optString("status")=="FAIL"&&name.startsWith("Q30"))result.put("syntheticKeyboardLabels",JSONArray(keyboardNodes().filter{it.isClickable}.map{it.contentDescription?.toString()?:it.text?.toString()}.take(70)))
+  step="setup"
+  try{block();result.put("status","PASS")}catch(t:Throwable){
+   // No window inventory, system menus or prediction labels in reports.
+   result.put("status","FAIL").put("error",t.toString()).put("step",step)
+   main{
+    if(host.hasWindowFocus() && field.hasFocus()){
+     result.put("fieldLength",field.length()).put("cursor",field.selectionEnd)
+    }
+   }
+  }
   records.put(result);sendStatus(0,Bundle().apply{putString("case",result.toString())})
  }
  override fun onCreate(arguments:Bundle?){super.onCreate(arguments);selectedCases=arguments?.getString("cases")?.split(",").orEmpty();performanceLabel=arguments?.getString("performanceLabel")?.replace(Regex("[^a-zA-Z0-9_-]"),"")?:"run";performanceTypos=arguments?.getString("performanceTypos")=="true";start()}
@@ -125,6 +318,7 @@ class QaRunner:Instrumentation() {
    host=startActivitySync(Intent(targetContext,QaActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))as QaActivity
    field=host.text
    await("host window"){main{host.hasWindowFocus()}}
+   typingChecks()
    case("Q32 Fast typing input latency across processes"){
     focus(host.text);await("English keyboard ready"){find("h")!=null||find("H")!=null}
     val raw=if(performanceTypos)"thsix ".repeat(16)else "hello world ".repeat(8)
@@ -135,19 +329,34 @@ class QaRunner:Instrumentation() {
      override fun afterTextChanged(s:android.text.Editable?){}
      override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){val size=s?.length?:0;if(size in 1..expected.length&&expected.startsWith(s.toString())&&!seen[size-1]&&starts[size-1]>0){seen[size-1]=true;latencies.add(SystemClock.uptimeMillis()-starts[size-1])}}
     }
-    main{field.addTextChangedListener(watcher)}
     val nodes=keyboardNodes();val firstRow=Rect().also{rect->nodes.first{it.contentDescription?.toString()?.equals("q",true)==true}.getBoundsInScreen(rect)}
     // A next-word candidate can itself be "I"; restrict coordinates to the key grid.
     val keyNodes=nodes.filter{node->val rect=Rect();node.getBoundsInScreen(rect);rect.top>=firstRow.top}
     val centers=expected.toSet().associateWith{char->val label=if(char==' ')"Пробел"else char.toString();val node=keyNodes.first{it.isClickable&&(it.contentDescription?.toString()?.equals(label,true)==true||it.text?.toString()?.equals(label,true)==true)};Rect().also{node.getBoundsInScreen(it)}}
+    var longestPressMs=0L
+    var longPressCount=0
     val dispatch=ArrayList<Long>();val started=SystemClock.uptimeMillis()
+    main{field.addTextChangedListener(watcher)}
     try{for((index,char)in expected.withIndex()){
      ownHost();val rect=centers.getValue(char);val down=SystemClock.uptimeMillis();starts[index]=down
-     for(action in listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP)){val event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,rect.centerX().toFloat(),rect.centerY().toFloat(),0).apply{source=InputDevice.SOURCE_TOUCHSCREEN};try{check(ui.injectInputEvent(event,true))}finally{event.recycle()}}
+     for(action in listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP)){
+      checkTouch(rect.exactCenterX(),rect.exactCenterY())
+      val now=SystemClock.uptimeMillis()
+      if(action==MotionEvent.ACTION_UP){
+       longestPressMs=maxOf(longestPressMs,now-down)
+       if(now-down>=ViewConfiguration.getLongPressTimeout())longPressCount++
+      }
+      val event=MotionEvent.obtain(down,now,action,rect.centerX().toFloat(),rect.centerY().toFloat(),0).apply{source=InputDevice.SOURCE_TOUCHSCREEN}
+      // On the software emulator, synchronize at UP to avoid holding Space through a slow frame.
+      try{check(ui.injectInputEvent(event,!avd || action==MotionEvent.ACTION_UP))}finally{event.recycle()}
+     }
      val elapsed=SystemClock.uptimeMillis()-down;dispatch.add(elapsed);if(elapsed<45)SystemClock.sleep(45-elapsed)
-    };expect(expected)}finally{main{field.removeTextChangedListener(watcher)}}
+    }
+     sendStatus(0,Bundle().apply{putString("longestPressMs",longestPressMs.toString());putString("longPressCount",longPressCount.toString())})
+     expect(expected)
+    }finally{main{field.removeTextChangedListener(watcher)}}
     fun p95(values:List<Long>)=values.sorted().let{if(it.isEmpty())0L else it[((it.size-1)*.95).toInt()]}
-    val report=JSONObject().put("label",performanceLabel).put("characters",expected.length).put("actualCharacters",text().length).put("elapsedMs",SystemClock.uptimeMillis()-started).put("targetIntervalMs",45).put("inputLatencySamples",latencies.size).put("inputLatencyP50Ms",latencies.sorted().let{it.getOrNull(it.size/2)?:0}).put("inputLatencyP95Ms",p95(latencies.toList())).put("dispatchP95Ms",p95(dispatch))
+    val report=JSONObject().put("label",performanceLabel).put("characters",expected.length).put("actualCharacters",text().length).put("elapsedMs",SystemClock.uptimeMillis()-started).put("targetIntervalMs",45).put("longestPressMs",longestPressMs).put("longPressCount",longPressCount).put("inputLatencySamples",latencies.size).put("inputLatencyP50Ms",latencies.sorted().let{it.getOrNull(it.size/2)?:0}).put("inputLatencyP95Ms",p95(latencies.toList())).put("dispatchP95Ms",p95(dispatch))
     File(targetContext.getExternalFilesDir(null),"typing-$performanceLabel.json").writeText(report.toString(2));sendStatus(0,Bundle().apply{putString("crossProcessPerformance",report.toString())})
    }
    case("Q30 Cross-process spelling preserves bold note formatting"){
@@ -155,7 +364,7 @@ class QaRunner:Instrumentation() {
     for(word in listOf("Амлет","Ашибка")){
      val value=android.text.SpannableString(word).apply{setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD),0,word.length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)}
      focus(host.text,value)
-     await("$word marked across InputConnection IPC"){main{field.text.getSpans(0,field.length(),android.text.style.SuggestionSpan::class.java).any{it.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED!=0}}}
+     await("$word marked across InputConnection IPC"){main{field.text.getSpans(0,field.length(),android.text.style.SuggestionSpan::class.java).any{it.localeObject?.language=="ru" && it.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED!=0}}}
      check(text()==word);check(main{field.selectionEnd==word.length&&field.text.getSpans(0,field.length(),android.text.style.StyleSpan::class.java).any{it.style==android.graphics.Typeface.BOLD}})
     }
    }
@@ -174,14 +383,22 @@ class QaRunner:Instrumentation() {
       focus(host.text,value)
       await("Highlight and misspelling in separate editor"){
        find(fixed)!=null && main{field.text.getSpans(0,field.length(),android.text.style.SuggestionSpan::class.java).any{
-        it.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED!=0
+        it.localeObject?.language=="ru" && it.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED!=0
        }}
       }
       tap("Пробел");expect("$fixed ")
       check(bold(fixed.length)){"Corrected word lost its style"}
-      check(main{field.text.getSpans(0,field.length(),android.text.style.SuggestionSpan::class.java).none{
-       it.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED!=0
-      }})
+      // In an English Android image the system checker may concurrently add
+      // its own English span to Cyrillic text. Preserve this evidence in the
+      // report, but still reject any remaining Russian or unlabelled error.
+      val marks=main{
+       field.text.getSpans(0,field.length(),android.text.style.SuggestionSpan::class.java)
+        .filter{it.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED!=0}
+        .map{it.localeObject?.language.orEmpty()}
+      }
+      actions.put(JSONObject().put("step","Q34 corrected $fixed")
+       .put("misspellingLanguages",JSONArray(marks)).put("englishMarks",marks.count{it=="en"}))
+      check(marks.all{it=="en"}){"Russian or unidentified error remains on $fixed: $marks"}
       if(word=="Пожалуста"){
        tap("Вернуть «$word»");expect("$word ")
       }else{
@@ -189,6 +406,42 @@ class QaRunner:Instrumentation() {
        tap("Пробел");expect("$word ")
       }
       check(bold(word.length)){"Restored word lost its style"}
+     }
+    }
+   }
+   if(selectedCases.contains("Q36"))case("Q36 Identify origin of Russian underlines on corrected text"){
+    // Only the synthetic QA field is observed. No editor or system settings are changed.
+    inRussianTextEditor{
+     fun recordMarks(stage:String){
+      val marks=main{
+       val contents=field.text
+       val spans=contents.getSpans(0,contents.length,android.text.style.SuggestionSpan::class.java)
+       JSONArray().apply{for(s in spans){
+        put(JSONObject().put("language",s.localeObject?.language?:"")
+         .put("start",contents.getSpanStart(s)).put("end",contents.getSpanEnd(s))
+         .put("misspelled",(s.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED)!=0)
+         .put("easyCorrection",(s.flags and android.text.style.SuggestionSpan.FLAG_EASY_CORRECT)!=0))
+       }}
+      }
+      actions.put(JSONObject().put("step",stage).put("marks",marks))
+     }
+     for((word,fixed)in listOf("Амлет" to "Омлет","Ашибка" to "Ошибка","Пожалуста" to "Пожалуйста")){
+      val value=android.text.SpannableString(word).apply{
+       setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD),0,word.length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+      }
+      focus(host.text,value)
+      await("Replacement present before correction"){find(fixed)!=null}
+      recordMarks("before "+word)
+      tap("Пробел");expect("$fixed ")
+      recordMarks("corrected "+fixed)
+      SystemClock.sleep(1200)
+      recordMarks("settled "+fixed)
+      expect("$fixed ")
+      check(main{field.text.getSpans(0,field.length(),android.text.style.StyleSpan::class.java).any{
+       it.style==android.graphics.Typeface.BOLD && field.text.getSpanStart(it)==0 && field.text.getSpanEnd(it)==fixed.length
+      }}){"Bold style lost"}
+      tap("Удалить");expect(word)
+      tap("Пробел");expect("$word ")
      }
     }
    }

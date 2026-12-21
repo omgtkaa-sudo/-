@@ -57,6 +57,27 @@ internal class CompactDictionary(assets: AssetManager, name: String, private val
 
     operator fun get(text: String): Int = finish(root, text, 0)
 
+    /** Look up adjacent transpositions without constructing every misspelling.
+     * The first and last letters must be intact and the answer unambiguous. */
+    fun frequentInternalSwap(text: String, minimumWeight: Int): String? {
+        var node = root
+        var match = -1
+        for (i in 0 until text.length - 2) {
+            if (i > 0 && text[i] != text[i+1]) {
+                val right = next(node, text[i+1])
+                val left = if (right == 0) 0 else next(right, text[i])
+                if (left != 0 && finish(left, text, i+2) >= minimumWeight) {
+                    if (match >= 0) return null
+                    match = i
+                }
+            }
+            node = next(node, text[i])
+            if (node == 0) break
+        }
+        if (match < 0) return null
+        return text.substring(0,match) + text[match+1] + text[match] + text.substring(match+2)
+    }
+
     /** Enumerate the outgoing edges of each matched prefix, constructing strings only on hits. */
     fun neighbors(text: String): Map<String, Int> {
         val hits = LinkedHashMap<String, Int>()

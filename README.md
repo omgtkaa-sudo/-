@@ -13,6 +13,8 @@
   <a href="docs/rustore/screenshots/04-settings.png"><img alt="Настройки клавиатуры" width="23%" src="docs/rustore/screenshots/04-settings.png"></a>
 </p>
 
+В ветке `main` уже есть изменения для следующего выпуска. Уточнены границы пробела и Enter, обработка заглавной буквы после точки и правила русской автозамены. [Исходники установщика 0.16](https://github.com/omgtkaa-sudo/-/tree/551a72cd9de786e9bef32620d3a67590b3ec4201) сохранены отдельно в истории проекта.
+
 ## Как начать
 
 1. Установите [подписанный файл 0.16](releases/0.16/Keyboard-omg_tka-0.16-RuStore.apk). [Контрольная сумма](releases/0.16/SHA256SUMS) поможет проверить загрузку.

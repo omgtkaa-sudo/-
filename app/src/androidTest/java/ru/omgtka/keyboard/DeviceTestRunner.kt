@@ -16,7 +16,19 @@ class DeviceTestRunner:Instrumentation(){
  lateinit var activity:TestActivity
  lateinit var automation:UiAutomation
  val records=JSONArray()
- val ime get()=KeyboardService.current?:error("IME not running")
+ private val avd=Build.HARDWARE in setOf("ranchu","goldfish")
+ private var noCapture=!avd
+ private val ime:KeyboardService get(){
+  val service=KeyboardService.current?:error("IME not running")
+  check(activity.hasWindowFocus() && editor().hasFocus() &&
+   service.currentInputEditorInfo?.packageName==targetContext.packageName &&
+   service.currentInputEditorInfo?.fieldId==fieldId){"Test editor lost focus"}
+  return service
+ }
+ private fun ownWindow()=automation.rootInActiveWindow?.packageName?.toString()==targetContext.packageName
+ private fun checkTouch(){
+  check(ownWindow() && main{ime.panel.isShown}){"Own test keyboard is no longer visible"}
+ }
  lateinit var output:File
  var selectedCases:List<String> = emptyList()
  var requestedRestoreLanguage:String?=null
@@ -26,22 +38,69 @@ class DeviceTestRunner:Instrumentation(){
  var performanceTypos=false
  var fieldId=100
  fun <T> main(block:()->T):T {val result=AtomicReference<T>();val failure=AtomicReference<Throwable>();runOnMainSync{try{result.set(block())}catch(t:Throwable){failure.set(t)}};failure.get()?.let{throw it};return result.get()}
- fun await(label:String,timeout:Long=if(Build.HARDWARE in setOf("ranchu","goldfish"))24000 else 6000,condition:()->Boolean){val deadline=SystemClock.uptimeMillis()+timeout;while(SystemClock.uptimeMillis()<deadline){if(condition())return;SystemClock.sleep(30)};error("Timeout: $label")}
+ fun await(label:String,timeout:Long=if(avd)24000 else 6000,condition:()->Boolean){val deadline=SystemClock.uptimeMillis()+timeout;while(SystemClock.uptimeMillis()<deadline){if(condition())return;SystemClock.sleep(30)};error("Timeout: $label")}
  fun editor()=activity.findViewById<EditText>(fieldId)
  fun text()=main{editor().text.toString()}
  fun focus(id:Int=100,value:String="",language:String="en"){
   fieldId=id
   check(automation.rootInActiveWindow?.packageName?.toString()==targetContext.packageName){"Test interrupted: own app is not foreground"}
-  main{targetContext.getSharedPreferences("keyboard",0).edit().putString("language",language).apply();editor().setText(value);editor().setSelection(value.length);editor().requestFocus();(activity.getSystemService(Context.INPUT_METHOD_SERVICE)as InputMethodManager).showSoftInput(editor(),InputMethodManager.SHOW_IMPLICIT)}
-  await("IME field $id"){main{KeyboardService.current?.let{service->runCatching{service.currentInputEditorInfo?.fieldId==id&&service.panel.isShown&&service.panel.keys.width>0}.getOrDefault(false)}==true}}
+  val restartFrom=main{
+   check(activity.hasWindowFocus()){"Test activity lost focus"}
+   val field=editor()
+   val manager=activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+   val previousSession=KeyboardService.current?.takeIf{field.hasFocus() && manager.isActive(field)}?.session
+   field.setText(value)
+   field.setSelection(value.length)
+   field.requestFocus()
+   // A previous case may have moved the cursor or left a pending correction.
+   // Request the same fresh EditorInfo as when opening a different editor.
+   if(previousSession!=null)manager.restartInput(field)
+   manager.showSoftInput(field,InputMethodManager.SHOW_IMPLICIT)
+   previousSession
+  }
+  await("IME field $id"){
+   main{KeyboardService.current?.let{service->runCatching{
+    service.currentInputEditorInfo?.packageName==targetContext.packageName &&
+     service.currentInputEditorInfo?.fieldId==id && service.session!=restartFrom &&
+     service.panel.isShown && service.panel.keys.width>0
+   }.getOrDefault(false)}==true}
+  }
   SystemClock.sleep(300)
-  main{ime.lang=language;ime.shift=0;ime.layer=if(ime.inputLayout.kind==InputKind.TEXT)0 else 1;ime.panel.showKeys();ime.refresh()};waitForIdleSync();SystemClock.sleep(180)
+  main{check(ime.panel.isShown);ime.lang=language;ime.shift=0;ime.layer=if(ime.inputLayout.kind==InputKind.TEXT)0 else 1;ime.panel.showKeys();ime.refresh()};waitForIdleSync();SystemClock.sleep(180)
  }
- fun point(key:String):Pair<Float,Float> = main{check(ime.currentInputEditorInfo?.packageName==targetContext.packageName&&editor().hasFocus()){ "Test editor lost focus; no touch injected" };val view=ime.panel.keys;val h=view.hits.first{it.key.value==key};val loc=IntArray(2);view.getLocationOnScreen(loc);h.rect.centerX()+loc[0] to h.rect.centerY()+loc[1]}
- fun inject(action:Int,p:Pair<Float,Float>,down:Long){check(automation.rootInActiveWindow?.packageName?.toString()==targetContext.packageName){"Test interrupted: own app is not foreground"};val e=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,p.first,p.second,0);e.source=InputDevice.SOURCE_TOUCHSCREEN;try{check(automation.injectInputEvent(e,true)){"Touch injection failed"}}finally{e.recycle()}}
+ fun point(key:String):Pair<Float,Float> {
+  var center:Pair<Float,Float>?=null
+  await("Visible key '$key' in test editor"){
+   center=main{
+    val view=activeKeys()
+    val keyHit=view.hits.firstOrNull{it.key.value==key}?:return@main null
+    val loc=IntArray(2)
+    view.getLocationOnScreen(loc)
+    keyHit.rect.centerX()+loc[0] to keyHit.rect.centerY()+loc[1]
+   }
+   center!=null
+  }
+  return checkNotNull(center)
+ }
+ private var longestPressMs=0L
+ private var longPressCount=0
+ fun inject(action:Int,p:Pair<Float,Float>,down:Long,burst:Boolean=false){
+  checkTouch()
+  val time=SystemClock.uptimeMillis()
+  if(burst && action==MotionEvent.ACTION_UP){
+   longestPressMs=maxOf(longestPressMs,time-down)
+   if(time-down>=ViewConfiguration.getLongPressTimeout())longPressCount++
+  }
+  val event=MotionEvent.obtain(down,time,action,p.first,p.second,0)
+  event.source=InputDevice.SOURCE_TOUCHSCREEN
+  // A slow software renderer may take a full long-press timeout to deliver
+  // a DOWN acknowledgement. Queue UP normally and synchronize on its result.
+  val sync=!(avd && burst && action==MotionEvent.ACTION_DOWN)
+  try{check(automation.injectInputEvent(event,sync)){"Touch injection failed"}}finally{event.recycle()}
+ }
  fun tap(key:String){val p=point(key);val down=SystemClock.uptimeMillis();inject(0,p,down);SystemClock.sleep(35);inject(1,p,down);SystemClock.sleep(35)}
  fun multi(action:Int,index:Int,positions:List<Pair<Float,Float>>,ids:List<Int>,down:Long){
-  check(automation.rootInActiveWindow?.packageName?.toString()==targetContext.packageName)
+  checkTouch()
   val props=Array(positions.size){i->MotionEvent.PointerProperties().apply{id=ids[i];toolType=MotionEvent.TOOL_TYPE_FINGER}}
   val coords=Array(positions.size){i->MotionEvent.PointerCoords().apply{x=positions[i].first;y=positions[i].second;pressure=1f;size=1f}}
   val e=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action or (index shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),positions.size,props,coords,0,0,1f,1f,0,0,InputDevice.SOURCE_TOUCHSCREEN,0)
@@ -49,9 +108,18 @@ class DeviceTestRunner:Instrumentation(){
  }
  fun overlap(first:String,second:String,release:Int){val a=point(first);val down=SystemClock.uptimeMillis();multi(0,0,listOf(a),listOf(0),down);val b=point(second);multi(5,1,listOf(a,b),listOf(0,1),down);multi(6,release,listOf(a,b),listOf(0,1),down);multi(1,0,listOf(if(release==0)b else a),listOf(if(release==0)1 else 0),down)}
  fun descendants(view:android.view.ViewGroup):List<View> = (0 until view.childCount).flatMap{val child=view.getChildAt(it);listOf(child)+if(child is android.view.ViewGroup)descendants(child)else emptyList()}
- fun tapView(view:View){val p=main{val loc=IntArray(2);view.getLocationOnScreen(loc);loc[0]+view.width/2f to loc[1]+view.height/2f};val down=SystemClock.uptimeMillis();inject(0,p,down);inject(1,p,down);waitForIdleSync()}
+ fun tapView(view:View){val p=main{check(view.isShown && view.rootView===ime.panel.rootView && view.width>0 && view.height>0){"Detached test button"};val loc=IntArray(2);view.getLocationOnScreen(loc);loc[0]+view.width/2f to loc[1]+view.height/2f};val down=SystemClock.uptimeMillis();inject(0,p,down);inject(1,p,down);waitForIdleSync()}
  fun swipe(word:String){val route=main{val v=ime.panel.keys;val loc=IntArray(2);v.getLocationOnScreen(loc);val g=v.gestureLayout();val centers=word.fold(emptyList<GesturePoint>()){a,c->val p=g.centers.getValue(c);if(a.lastOrNull()==p)a else a+p};SpatialGestureDecoder.resample(centers,40).map{it.x+loc[0] to it.y+loc[1]}};val down=SystemClock.uptimeMillis();inject(0,route.first(),down);for(p in route.drop(1)){SystemClock.sleep(9);inject(2,p,down)};inject(1,route.last(),down)}
- fun expect(value:String){await("text '$value', actual '${text()}'"){text()==value}}
+ fun expect(value:String){
+  try{await("Expected synthetic text '$value'"){text()==value}}
+  catch(problem:IllegalStateException){
+   // The test editor contains only fixed examples. Report lengths and the
+   // first mismatching index without ever copying a field's contents.
+   val actual=text()
+   val index=value.commonPrefixWith(actual).length
+   throw IllegalStateException("Mismatch at index $index of ${value.length}, actual length ${actual.length}",problem)
+  }
+ }
  fun chooseCandidate(value:String){
   var candidate:TextView?=null
   await("candidate '$value'"){main{
@@ -61,7 +129,210 @@ class DeviceTestRunner:Instrumentation(){
   }}
   tapView(candidate?:error("Candidate disappeared: $value"))
  }
+ // Test positions are taken from the visible keys, independent of the hit detector.
+ private fun activeKeys():KeysView {
+  check(activity.hasWindowFocus() && editor().hasFocus() &&
+   ime.currentInputEditorInfo?.packageName==targetContext.packageName &&
+   ime.currentInputEditorInfo?.fieldId==fieldId && ime.panel.keys.isShown) {
+   "Test keyboard or field lost focus"
+  }
+  return ime.panel.keys
+ }
+ private fun tapSpaceEdge(right:Boolean,drift:Boolean=false) {
+  val (start,end)=main {
+   val keys=activeKeys()
+   val space=keys.hits.single{it.key.value==KeyboardModel.SPACE}.rect
+   val at=IntArray(2)
+   keys.getLocationOnScreen(at)
+   val inset=(if(drift)4f else 2f)*keys.d
+   val x=at[0]+(if(right)space.right-inset else space.left+inset)
+   val y=at[1]+space.centerY()
+   (x to y) to ((if(drift)x+19f*keys.d else x) to y)
+  }
+  val down=SystemClock.uptimeMillis()
+  inject(MotionEvent.ACTION_DOWN,start,down)
+  SystemClock.sleep(24)
+  if(drift)inject(MotionEvent.ACTION_MOVE,end,down)
+  inject(MotionEvent.ACTION_UP,end,down)
+  waitForIdleSync()
+  main{activeKeys()}
+ }
+ private fun expectSentence(prefix:String,word:String){
+  val initial=word.first().toString()
+  await("Automatic return to alphabet and capital $initial"){
+   main{ime.layer==0 && ime.shift==1 && activeKeys().hits.any{it.key.value==initial}}
+  }
+  tap(initial)
+  expect(prefix+initial)
+  await("One-shot capital consumed"){
+   main{ime.shift==0 && activeKeys().hits.any{it.key.value==word[1].toString()}}
+  }
+  word.drop(1).forEach{tap(it.toString())}
+  expect(prefix+word)
+  check(main{editor().selectionStart==editor().length() && editor().selectionEnd==editor().length()})
+ }
+ // Replay real touch coordinates with the original event times. Synchronous
+ // injection into an emulator can spend more than 350 ms waiting for one frame.
+ private fun spacePair(intervalMs:Long) {
+  require(intervalMs in 70L..900L)
+  val p=point("space")
+  val first=SystemClock.uptimeMillis()-intervalMs-36
+  for(down in listOf(first,first+intervalMs)) {
+   for(action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)){
+    checkTouch()
+    val time=if(action==MotionEvent.ACTION_DOWN)down else down+36
+    val event=MotionEvent.obtain(down,time,action,p.first,p.second,0)
+    event.source=InputDevice.SOURCE_TOUCHSCREEN
+    try{check(automation.injectInputEvent(event,!avd || action==MotionEvent.ACTION_UP)){"Pair injection failed"}}finally{event.recycle()}
+   }
+  }
+  waitForIdleSync()
+  sendStatus(0,Bundle().apply{putString("contactIntervalMs",intervalMs.toString())})
+ }
+ private fun typingChecks(){
+  case("D40 Visible space edges cannot activate Enter or emoji"){
+   focus(language="ru",value="Привет")
+   tapSpaceEdge(right=true)
+   expect("Привет ")
+   tap("и")
+   tapSpaceEdge(right=false)
+   expect("Привет и ")
+   tap("я")
+   tapSpaceEdge(right=true,drift=true)
+   expect("Привет и я ")
+  }
+  case("D41 Period via 123 returns to letters and capitalizes exactly one RU and EN letter"){
+   for((language,first,next) in listOf(Triple("ru","Привет","Мир"),Triple("en","Hello","World"))){
+    focus(language=language,value=first)
+    tap("layer")
+    tap(".")
+    expect("$first.")
+    tap("space")
+    expect("$first. ")
+    expectSentence("$first. ",next)
+   }
+  }
+  case("D42 Choosing a word leaves no gap before punctuation or duplicate spaces"){
+   focus(language="ru",value="Превет")
+   chooseCandidate("Привет")
+   expect("Привет ")
+   tap("layer");tap(".");tap("space")
+   expect("Привет. ")
+   expectSentence("Привет. ","Да")
+   focus(language="en",value="thsi")
+   chooseCandidate("this")
+   expect("this ")
+   tap("space")
+   tap("a")
+   expect("this a")
+  }
+  case("D43 T9 preserves Russian inflections and still fixes obvious typos"){
+   for(word in listOf("встречку","сменку","рождений","задолбали","приглушения","ооочень")){
+    focus(language="ru",value=word)
+    tap("space")
+    expect("$word ")
+   }
+   focus(language="ru",value="полсе")
+   tap("space");expect("после ")
+   tap("delete");expect("полсе")
+   tap("space");expect("полсе ")
+  }
+  case("D44 Intentional Enter inserts a single newline and activates one capital"){
+   focus(language="ru",value="Первая")
+   tap("enter")
+   expect("Первая\n")
+   expectSentence("Первая\n","Да")
+  }
+  case("D45 Double space inserts a period and capitalizes the actual next letter"){
+   focus(language="ru",value="Привет")
+   spacePair(150)
+   expect("Привет. ")
+   expectSentence("Привет. ","Мир")
+   focus(language="ru",value="Привет")
+   spacePair(600)
+   expect("Привет  ")
+   check(main{ime.shift==0}){"Slow spaces must not start a new sentence"}
+  }
+  case("D46 Soft wrapping leaves only ordinary spaces in the text"){
+   focus(language="ru",value="Слова для проверки переноса строки ".repeat(3)+"мир")
+   val value=text()
+   tapSpaceEdge(right=true)
+   "мир".forEach{tap(it.toString())}
+   expect("$value мир")
+   await("Text wraps in the test editor"){main{editor().lineCount>1}}
+   check(text().none{it=='\n'||it=='\r'||it=='\u2028'||it=='\u2029'})
+  }
+  case("D47 Paced Android key-view taps with exact text, spacing and case"){
+   // UI automation cannot sustain phone-rate down/up pairs when the emulator
+   // renders in software. Dispatch inside our own IME and measure achieved time.
+   // D32 and D37 still test the complete input path through the system.
+   val measurements=JSONArray()
+   fun burst(language:String,initial:String,raw:String,expected:String){
+    focus(language=language,value=initial)
+    val intervals=ArrayList<Long>()
+    val started=SystemClock.uptimeMillis()
+    var previous=started
+    for((index,char) in raw.withIndex()){
+     val due=started+index*45L
+     val remaining=due-SystemClock.uptimeMillis()
+     if(remaining>0)SystemClock.sleep(remaining)
+     val down=main{
+      val view=activeKeys()
+      val value=if(char==' ')"space" else if(char=='#')"layer" else char.toString()
+      val rect=view.hits.single{it.key.value.equals(value,ignoreCase=true)}.rect
+      val at=SystemClock.uptimeMillis()
+      for(action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)){
+       val event=MotionEvent.obtain(at,SystemClock.uptimeMillis(),action,rect.centerX(),rect.centerY(),0)
+       event.source=InputDevice.SOURCE_TOUCHSCREEN
+       try{check(view.dispatchTouchEvent(event))}finally{event.recycle()}
+      }
+      at
+     }
+     if(index>0)intervals.add(down-previous)
+     previous=down
+    }
+    val elapsed=SystemClock.uptimeMillis()-started
+    expect(expected)
+    check(main{editor().selectionEnd==expected.length && editor().selectionStart==expected.length})
+    measurements.put(JSONObject().put("language",language).put("taps",raw.length)
+     .put("expectedLength",expected.length).put("targetIntervalMs",45).put("elapsedMs",elapsed)
+     .put("firstToLastMs",previous-started).put("intervalP50Ms",intervals.sorted()[intervals.size/2])
+     .put("intervalP95Ms",intervals.sorted()[((intervals.size-1)*.95).toInt()]).put("matched",true))
+   }
+   burst("en","Say ","hello world ".repeat(8),"Say "+"hello world ".repeat(8))
+   burst("ru","Начало","#. мир превет спасибо".repeat(4)+" ","Начало"+". Мир привет спасибо".repeat(4)+" ")
+   File(output,"paced-burst.json").writeText(measurements.toString(2))
+   sendStatus(0,Bundle().apply{putString("pacedResults",measurements.toString())})
+  }
+ }
+ private fun snapshotSettings(prefs:SharedPreferences):Map<String,Any?> {
+  val keys=listOf("theme","language","recent","hand","spellcheck","autocorrect",
+   "suggestions","haptic","personalWords","layoutCorrection","caps","period","t9Level")
+  val values=prefs.all
+  return keys.associateWith{key->values[key].let{if(it is Set<*>)it.toSet() else it}}
+ }
+ private fun restoreSettings(prefs:SharedPreferences,previous:Map<String,Any?>) {
+  val edit=prefs.edit()
+  for((key,value) in previous)when(value){
+   null->edit.remove(key)
+   is Boolean->edit.putBoolean(key,value)
+   is String->edit.putString(key,value)
+   is Set<*>->edit.putStringSet(key,value.filterIsInstance<String>().toSet())
+  }
+  if(avd){
+   requestedRestoreLanguage?.let{edit.putString("language",it)}
+   requestedRestoreTheme?.let{edit.putString("theme",it)}
+  }
+  check(edit.commit()){"Failed to persist original preferences"}
+  KeyboardService.current?.takeIf{service->
+   ::activity.isInitialized && activity.hasWindowFocus() && service.currentInputEditorInfo?.packageName==targetContext.packageName
+  }?.let{service->
+   service.lang=prefs.getString("language","ru")?:"ru"
+   if(service.isInputViewShown)service.panel.showKeys()
+  }
+ }
  fun capture(name:String){
+  if(noCapture)return
   waitForIdleSync();SystemClock.sleep(150)
   val source=main{check(ime.currentInputEditorInfo?.packageName==targetContext.packageName&&editor().hasFocus());val panel=ime.panel;val loc=IntArray(2);panel.getLocationInWindow(loc);ime.window!!.window!! to android.graphics.Rect(loc[0],loc[1],loc[0]+panel.width,loc[1]+panel.height)}
   val bitmap=Bitmap.createBitmap(source.second.width(),source.second.height(),Bitmap.Config.ARGB_8888)
@@ -71,8 +342,9 @@ class DeviceTestRunner:Instrumentation(){
   File(output,"$name.png").outputStream().use{bitmap.compress(Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()
  }
  fun captureSettings(settings:Activity,name:String){
+  if(noCapture)return
   waitForIdleSync();SystemClock.sleep(150)
-  val source=main{check(automation.rootInActiveWindow?.packageName?.toString()==targetContext.packageName);val view=settings.window.decorView;Triple(settings.window,view.width,view.height)}
+  val source=main{check(settings.hasWindowFocus() && ownWindow());val view=settings.window.decorView;Triple(settings.window,view.width,view.height)}
   val bitmap=Bitmap.createBitmap(source.second,source.third,Bitmap.Config.ARGB_8888)
   val completed=java.util.concurrent.CountDownLatch(1);val result=java.util.concurrent.atomic.AtomicInteger(-1)
   PixelCopy.request(source.first,bitmap,{code->result.set(code);completed.countDown()},Handler(Looper.getMainLooper()))
@@ -131,7 +403,7 @@ class DeviceTestRunner:Instrumentation(){
   bitmap.recycle()
  }
  private fun storeScreens(){
-  check(BuildConfig.STORE_EDITION && Build.HARDWARE in setOf("ranchu","goldfish"))
+  check(!noCapture && BuildConfig.STORE_EDITION && avd && ownWindow())
   val prefs=targetContext.getSharedPreferences("keyboard",0)
   val previousHand=prefs.getString("hand","center")
   try{
@@ -184,25 +456,33 @@ class DeviceTestRunner:Instrumentation(){
   }finally{main{prefs.edit().putString("hand",previousHand).commit()}}
  }
  fun case(name:String,block:()->Unit){if(selectedCases.isNotEmpty()&&selectedCases.none{name.startsWith(it)})return;val started=SystemClock.elapsedRealtime();val row=JSONObject().put("case",name);try{block();row.put("status","PASS")}catch(t:Throwable){row.put("status","FAIL").put("error",t.toString());runCatching{capture("failure-${records.length()}")}};row.put("durationMs",SystemClock.elapsedRealtime()-started);records.put(row);sendStatus(0,Bundle().apply{putString("case",row.toString())})}
- override fun onCreate(arguments:Bundle?){super.onCreate(arguments);selectedCases=arguments?.getString("cases")?.split(",").orEmpty();requestedRestoreLanguage=arguments?.getString("restoreLanguage");requestedRestoreTheme=arguments?.getString("restoreTheme");requestedEnableSpelling=arguments?.getString("enableSpelling")=="true";performanceLabel=arguments?.getString("performanceLabel")?.replace(Regex("[^a-zA-Z0-9_-]"),"")?:"run";performanceTypos=arguments?.getString("performanceTypos")=="true";start()}
+ override fun onCreate(arguments:Bundle?){super.onCreate(arguments);noCapture=!avd || arguments?.getString("noCapture")=="true";selectedCases=arguments?.getString("cases")?.split(",").orEmpty();requestedRestoreLanguage=arguments?.getString("restoreLanguage");requestedRestoreTheme=arguments?.getString("restoreTheme");requestedEnableSpelling=arguments?.getString("enableSpelling")=="true";performanceLabel=arguments?.getString("performanceLabel")?.replace(Regex("[^a-zA-Z0-9_-]"),"")?:"run";performanceTypos=arguments?.getString("performanceTypos")=="true";start()}
  override fun onStart(){
-  var originalTheme:String?=null;var originalLanguage:String?=null;var originalRecent:String?=null
+  val prefs=targetContext.getSharedPreferences("keyboard",0)
+  val savedSettings=snapshotSettings(prefs)
+  val originalTheme=requestedRestoreTheme?:prefs.getString("theme","system")
   try{
    output=File(targetContext.getExternalFilesDir(null),"keyboard-qa").apply{mkdirs()}
    automation=getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)?:error("UI automation unavailable")
    activity=startActivitySync(Intent(targetContext,TestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))as TestActivity
    await("own test activity window after launch"){automation.rootInActiveWindow?.packageName?.toString()==targetContext.packageName&&main{activity.hasWindowFocus()}}
-   originalRecent=targetContext.getSharedPreferences("keyboard",0).getString("recent","")
-   if(requestedEnableSpelling)main{targetContext.getSharedPreferences("keyboard",0).edit().putBoolean("spellcheck",true).commit()}
-   originalTheme=requestedRestoreTheme?:targetContext.getSharedPreferences("keyboard",0).getString("theme","system");originalLanguage=requestedRestoreLanguage?:targetContext.getSharedPreferences("keyboard",0).getString("language","ru");focus()
+   if(requestedEnableSpelling)main{prefs.edit().putBoolean("spellcheck",true).commit()}
+   val runTyping=selectedCases.isEmpty() || selectedCases.any { id-> (40..47).any{("D"+it).startsWith(id)} }
+   if(runTyping)main{
+    prefs.edit().putBoolean("caps",true).putBoolean("period",true)
+     .putBoolean("autocorrect",true).putBoolean("suggestions",true)
+     .putString("t9Level","balanced").commit()
+   }
+   focus()
+   if(runTyping)typingChecks()
    case("D01 English native taps"){focus();"hello".forEach{tap(it.toString())};expect("hello")}
    case("D02 Russian native taps"){focus(language="ru");tap("shift");"Привет".forEach{tap(it.toString())};expect("Привет")}
-   case("D03 Space punctuation and auto-capital"){focus(value="hello");tap("space");tap("space");expect("hello. ");check(main{ime.shift==1})}
+   case("D03 Space punctuation and auto-capital"){focus(value="hello");spacePair(180);expect("hello. ");check(main{ime.shift==1})}
    case("D04 Real swipe then whole-word delete"){focus();swipe("hello");expect("hello");tap("delete");expect("")}
    case("D05 Closed swipe path"){focus();swipe("test");expect("test")}
    case("D06 Consecutive swipes and native letter"){focus();swipe("hello");swipe("world");tap("x");expect("hello world x")}
    case("D07 Trackpad changes cursor without text"){focus(value="hello world");val p=point("space");val down=SystemClock.uptimeMillis();inject(0,p,down);SystemClock.sleep(650);check(main{ime.panel.trackpadActive});for(i in 1..8){inject(2,p.first-i*12f to p.second,down);SystemClock.sleep(20)};inject(1,p.first-96 to p.second,down);await("cursor moved"){main{editor().selectionEnd<11}};check(text()=="hello world");check(main{!ime.panel.trackpadActive})}
-   case("D08 Decimal native keypad and Next"){focus(id=103);val sep=main{ime.inputLayout.separator};check(main{ime.panel.keys.hits.none{it.key.value=="a"}});tap("1");tap("2");tap(sep);tap("0");expect("12${sep}0");capture("number");main{ime.key("enter")};await("Next focuses password"){main{activity.findViewById<EditText>(104).hasFocus()}}}
+   case("D08 Decimal native keypad and Next"){focus(id=103);val sep=main{ime.inputLayout.separator};check(main{ime.panel.keys.hits.none{it.key.value=="a"}});tap("1");tap("2");tap(sep);tap("0");expect("12${sep}0");capture("number");val next=main{descendants(ime.panel).filterIsInstance<TextView>().first{it.isShown&&it.isClickable&&it.contentDescription=="Далее"}};tapView(next);await("Next focuses password"){main{activity.findViewById<EditText>(104).hasFocus()}}}
    case("D09 Password privacy and literal spaces"){focus(id=104);check(main{ime.privateField&&!ime.prose});tap("a");tap("space");tap("space");expect("a  ")}
    case("D10 Emoji insertion and grapheme delete"){focus();tap("emoji");waitForIdleSync();val p=main{val grid=(0 until ime.panel.childCount).map{ime.panel.getChildAt(it)}.filterIsInstance<android.view.ViewGroup>().flatMap{findGrids(it)}.first();val child=grid.getChildAt(0)?:error("No emoji visible");val loc=IntArray(2);child.getLocationOnScreen(loc);loc[0]+child.width/2f to loc[1]+child.height/2f};val down=SystemClock.uptimeMillis();inject(0,p,down);inject(1,p,down);await("emoji inserted"){text().isNotEmpty()};main{ime.panel.showKeys()};tap("delete");expect("")}
    case("D11 Dark/light keyboard geometry and captures"){focus();for(theme in listOf("dark","light")){main{ime.prefs.edit().putString("theme",theme).apply();ime.panel.showKeys()};waitForIdleSync();capture(theme);check(main{val view=ime.panel.keys;val loc=IntArray(2);view.getLocationOnScreen(loc);loc[1]+view.height<=activity.resources.displayMetrics.heightPixels})}}
@@ -268,6 +548,7 @@ class DeviceTestRunner:Instrumentation(){
    }
    case("D37 Native fast input including real substitutions"){
     focus(language="ru")
+    longestPressMs=0L;longPressCount=0
     val raw="превет спасиба пожалуста ашибка потомучто ".repeat(2)
     val expected="привет спасибо пожалуйста ошибка потому что ".repeat(2)
     val started=SystemClock.uptimeMillis()
@@ -275,16 +556,18 @@ class DeviceTestRunner:Instrumentation(){
     for(c in raw){
      val p=point(if(c==' ')"space" else c.toString())
      val down=SystemClock.uptimeMillis()
-     inject(MotionEvent.ACTION_DOWN,p,down)
-     inject(MotionEvent.ACTION_UP,p,down)
+     inject(MotionEvent.ACTION_DOWN,p,down,burst=true)
+     inject(MotionEvent.ACTION_UP,p,down,burst=true)
      val elapsed=SystemClock.uptimeMillis()-down
      if(elapsed<45)SystemClock.sleep(45-elapsed)
      taps++
     }
+    sendStatus(0,Bundle().apply{putString("longestPressMs",longestPressMs.toString());putString("longPressCount",longPressCount.toString())})
     expect(expected)
     check(main{editor().selectionEnd==expected.length})
     val report=JSONObject().put("taps",taps).put("expectedLength",expected.length).put("elapsedMs",SystemClock.uptimeMillis()-started)
      .put("matched",text()==expected).put("corrections",10).put("targetIntervalMs",45)
+     .put("longestPressMs",longestPressMs).put("longPressCount",longPressCount)
     File(output,"t9-typing.json").writeText(report.toString(2))
    }
    case("D38 Separate editor protections and valid word forms"){
@@ -327,21 +610,21 @@ class DeviceTestRunner:Instrumentation(){
     val thread=HandlerThread("KeyboardFrameMetrics").apply{start()};val window=main{ime.window!!.window!!}
     val listener=Window.OnFrameMetricsAvailableListener{_,metrics,_->frames.add(metrics.getMetric(FrameMetrics.TOTAL_DURATION))}
     main{window.addOnFrameMetricsAvailableListener(listener,Handler(thread.looper))}
+    longestPressMs=0L;longPressCount=0
     val expected=if(performanceTypos)"thsix ".repeat(16)else "hello world ".repeat(8);val started=SystemClock.uptimeMillis()
     try{
      for(char in expected){val key=if(char==' ')"space"else char.toString();val p=point(key);val down=SystemClock.uptimeMillis()
       for(action in listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP)){
-       check(main{editor().hasFocus()&&ime.currentInputEditorInfo?.packageName==targetContext.packageName})
-       val event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,p.first,p.second,0).apply{source=InputDevice.SOURCE_TOUCHSCREEN}
-       try{check(automation.injectInputEvent(event,true))}finally{event.recycle()}
+       inject(action,p,down,burst=true)
       }
       val elapsed=SystemClock.uptimeMillis()-down;dispatch.add(elapsed);if(elapsed<45)SystemClock.sleep(45-elapsed)
      }
+     sendStatus(0,Bundle().apply{putString("longestPressMs",longestPressMs.toString());putString("longPressCount",longPressCount.toString())})
      expect(expected);SystemClock.sleep(400)
     }finally{main{window.removeOnFrameMetricsAvailableListener(listener)};thread.quitSafely()}
     fun percentile(values:List<Long>,fraction:Double):Double{val sorted=values.sorted();return if(sorted.isEmpty())0.0 else sorted[((sorted.size-1)*fraction).toInt()]/1_000_000.0}
     val durations=frames.toList();val refresh=main{ime.panel.display?.refreshRate?:60f};val budget=1_000_000_000.0/refresh
-    val report=JSONObject().put("label",performanceLabel).put("characters",expected.length).put("actualCharacters",text().length).put("elapsedMs",SystemClock.uptimeMillis()-started).put("targetIntervalMs",45).put("imeFrames",durations.size).put("refreshRate",refresh).put("frameP50Ms",percentile(durations,.5)).put("frameP95Ms",percentile(durations,.95)).put("framesOverBudget",durations.count{it>budget}).put("dispatchP95Ms",dispatch.sorted().let{it[((it.size-1)*.95).toInt()]})
+    val report=JSONObject().put("label",performanceLabel).put("characters",expected.length).put("actualCharacters",text().length).put("elapsedMs",SystemClock.uptimeMillis()-started).put("targetIntervalMs",45).put("longestPressMs",longestPressMs).put("longPressCount",longPressCount).put("imeFrames",durations.size).put("refreshRate",refresh).put("frameP50Ms",percentile(durations,.5)).put("frameP95Ms",percentile(durations,.95)).put("framesOverBudget",durations.count{it>budget}).put("dispatchP95Ms",dispatch.sorted().let{it[((it.size-1)*.95).toInt()]})
     File(output,"typing-performance-$performanceLabel.json").writeText(report.toString(2));sendStatus(0,Bundle().apply{putString("typingPerformance",report.toString())})
    }
    case("D31 Synthetic editor styled text transport diagnostics"){
@@ -369,7 +652,7 @@ class DeviceTestRunner:Instrumentation(){
    }
    case("D27 Inline host synthetic code tap without extra space"){
     focus()
-    val chip=main{Button(targetContext).apply{text="Тестовый код 042681";contentDescription="Тестовый код 042681";setOnClickListener{ime.currentInputConnection?.commitText("042681",1);ime.panel.setInlineSuggestions(emptyList());ime.refreshCandidates()}}.also{ime.panel.setInlineSuggestions(listOf(it))}}
+    val chip=main{Button(targetContext).apply{text="Тестовый код 042681";contentDescription="Тестовый код 042681";setOnClickListener{val service=runCatching{ime}.getOrNull()?:return@setOnClickListener;service.currentInputConnection?.commitText("042681",1);service.panel.setInlineSuggestions(emptyList());service.refreshCandidates()}}.also{ime.panel.setInlineSuggestions(listOf(it))}}
     waitForIdleSync();check(text().isEmpty());capture("inline-test-code");tapView(chip);expect("042681")
    }
    case("D28 Inline host clears across field changes"){
@@ -390,14 +673,24 @@ class DeviceTestRunner:Instrumentation(){
    case("D26 Spelling preserves middle cursor and respects setting"){
     focus(value="say thsi today");main{editor().setSelection(6)}
     await("midword spelling span"){main{editor().text.getSpans(0,editor().length(),android.text.style.SuggestionSpan::class.java).any{editor().text.getSpanStart(it)==4&&editor().text.getSpanEnd(it)==8}}}
-    check(text()=="say thsi today");check(main{editor().selectionEnd==6});chooseCandidate("this");expect("say this today")
+    check(text()=="say thsi today"){"Styling changed synthetic text"}
+    check(main{editor().selectionStart==6 && editor().selectionEnd==6}){"Styling moved the cursor"}
+    chooseCandidate("this");expect("say this today")
     val original=main{ime.prefs.getBoolean("spellcheck",true)}
-    try{main{ime.prefs.edit().putBoolean("spellcheck",false).apply()};focus(value="thsi");SystemClock.sleep(700);check(main{editor().text.getSpans(0,editor().length(),android.text.style.SuggestionSpan::class.java).isEmpty()})}
+    try{
+     main{ime.prefs.edit().putBoolean("spellcheck",false).apply()}
+     focus(value="thsi")
+     SystemClock.sleep(700)
+     val spans=main{editor().text.getSpans(0,editor().length(),android.text.style.SuggestionSpan::class.java).map{it.localeObject?.language?:"unknown"}}
+     check(spans.isEmpty()){"Independent spelling marks with keyboard check off: $spans"}
+    }
     finally{main{ime.prefs.edit().putBoolean("spellcheck",original).commit()}}
    }
    if(selectedCases.contains("D39"))case("D39 RuStore preview on an emulator only"){storeScreens()}
    case("D24 Grouped settings light dark and switch persistence"){
+    check(ownWindow()){"Test interrupted before settings"}
     val settings=startActivitySync(Intent(targetContext,SetupActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))as SetupActivity
+    await("Test settings window"){main{settings.hasWindowFocus()}&&ownWindow()}
     for(theme in listOf("light","dark")){
      main{settings.prefs.edit().putString("theme",theme).apply();settings.render()};waitForIdleSync()
      check(main{descendants(settings.box).filterIsInstance<IosToggle>().size==11})
@@ -405,14 +698,14 @@ class DeviceTestRunner:Instrumentation(){
     }
     val previous=main{settings.prefs.getBoolean("haptic",true)}
     val row=main{descendants(settings.box).first{it.contentDescription=="Тактильный отклик"}}
-    main{row.performClick()};check(main{settings.prefs.getBoolean("haptic",true)!=previous})
+    main{check(settings.hasWindowFocus());row.performClick()};check(main{settings.prefs.getBoolean("haptic",true)!=previous})
     main{settings.prefs.edit().putBoolean("haptic",previous).putString("theme",originalTheme?:"system").commit();settings.render()}
    }
   }catch(t:Throwable){records.put(JSONObject().put("case","SETUP").put("status","FAIL").put("error",t.stackTraceToString()))}
   finally{
-   // Instrumentation can terminate the process immediately; persist the user's enable request first.
-   if(requestedEnableSpelling)runCatching{main{targetContext.getSharedPreferences("keyboard",0).edit().putBoolean("spellcheck",true).commit()}}
-   runCatching{main{KeyboardService.current?.let{service->originalRecent?.let{service.prefs.edit().putString("recent",it).commit()};originalTheme?.let{service.prefs.edit().putString("theme",it).commit()};originalLanguage?.let{service.lang=it;service.prefs.edit().putString("language",it).commit()};service.panel.showKeys()}}}
+   runCatching{main{restoreSettings(prefs,savedSettings)}}.onFailure{
+    records.put(JSONObject().put("case","RESTORE").put("status","FAIL").put("error",it.toString()))
+   }
    val report=JSONObject().put("device",Build.MODEL).put("sdk",Build.VERSION.SDK_INT).put("cases",records);runCatching{File(output,"device-report.json").writeText(report.toString(2))}
    val failed=(0 until records.length()).count{records.getJSONObject(it).getString("status")=="FAIL"}
    finish(if(failed==0)Activity.RESULT_OK else Activity.RESULT_CANCELED,Bundle().apply{putString("stream",report.toString(2));putInt("failures",failed)})

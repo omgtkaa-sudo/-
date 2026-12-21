@@ -85,9 +85,49 @@ internal class TypingAssistant(
     private val en = Vocabulary(assets, "en")
     private fun vocab(lang: String) = if (lang=="ru") ru else en
 
+    /** A missing case form is not evidence that the author meant a different noun.
+     * Check the stem against the full dictionary, including low-frequency entries.
+     * These inferred forms never become replacement candidates for another word.
+     */
+    private fun russianForm(s: String): Boolean {
+        if (s.length < 5) return false
+        fun known(base: String) = ru.valid[base] and 1 != 0 || base in KEEP_LITERAL
+        return when {
+            s.endsWith("ится") -> known(s.dropLast(2) + "ься")
+            s.endsWith("инги") || s.endsWith("инга") || s.endsWith("ингу") -> known(s.dropLast(1))
+            s.endsWith("ний") || s.endsWith("ния") || s.endsWith("нию") ||
+                s.endsWith("нии") -> known(s.dropLast(1) + "е")
+            s.endsWith("нием") || s.endsWith("ниям") || s.endsWith("ниях") ->
+                known(s.dropLast(2) + "е")
+            s.endsWith("ниями") -> known(s.dropLast(3) + "е")
+            s.length>=7 && s.endsWith("ами") -> known(s.dropLast(3))
+            s.length>=7 && (s.endsWith("ах") || s.endsWith("ам")) -> known(s.dropLast(2))
+            s.length>=6 && s[s.lastIndex-1] == 'к' && s[s.lastIndex-2]!='к' && s.last() in "ауеи" ->
+                known(s.dropLast(2) + "а") || known(s.dropLast(1) + "а")
+            s.length>=7 && (s.endsWith("кой") || s.endsWith("кою")) -> known(s.dropLast(3) + "а")
+            s.length>=8 && s.startsWith("за") && (s.endsWith("ал") ||
+                s.endsWith("ала") || s.endsWith("али")) -> known(s.drop(2))
+            else -> false
+        }
+    }
+
+    // There is no frequency prior for this part of the dictionary. Avoid
+    // changing a prefix or an inflection on the strength of a single match.
+    private fun reliableRareEdit(s: String, candidate: String): Boolean {
+        var i=0
+        while (i<s.length && i<candidate.length && s[i]==candidate[i]) i++
+        return when(kind(s,candidate,"ru")) {
+            Kind.SWAP -> i>=2 && i+3<s.length
+            Kind.REPEAT -> i>=2 && i<s.lastIndex
+            Kind.DROPPED -> i>=3 && i+3<s.length
+            else -> false
+        }
+    }
+
     fun recognized(s: String, lang: String): Boolean {
         val words = vocab(lang)
-        return s !in words.fixes && (frequencies[lang]?.containsKey(s)==true || words.valid[s] and 1 != 0)
+        return s !in words.fixes && (frequencies[lang]?.containsKey(s)==true ||
+            words.valid[s] and 1 != 0 || s in KEEP_LITERAL || lang == "ru" && russianForm(s))
     }
 
     fun exception(s: String, lang: String) = vocab(lang).fixes[s]
@@ -97,6 +137,16 @@ internal class TypingAssistant(
         DROPPED(0.90), EXTRA(0.48), OTHER(0.0), DOUBLE(-2.10)
     }
     private data class Match(val word: String, val weight: Int, val kind: Kind, val score: Double)
+
+    // In a long adjective with a missing vowel, retaining the entire stem and
+    // matching another dictionary form is stronger evidence than raw popularity.
+    private fun restoresAdjective(s: String, word: String): Boolean {
+        if (s.length < 7 || word.length != s.length + 1 || word.last() != s.last()) return false
+        val ending = word.takeLast(2)
+        if (ending !in ADJECTIVE_ENDINGS || s.dropLast(1) != word.dropLast(2)) return false
+        val stem = word.dropLast(2)
+        return ru.valid[stem + "ый"] and 1 != 0 || ru.valid[stem + "ий"] and 1 != 0
+    }
 
     private fun neighbor(a: Char,b: Char,lang: String): Boolean {
         val rows=if(lang=="ru") RU_ROWS else EN_ROWS
@@ -136,7 +186,8 @@ internal class TypingAssistant(
             val contextScore = support.firstOrNull { it.word==word }?.score ?: 0.0
             val lexical = ln(1.0+weight)*.62
             val contextual = ln(1.0+contextScore*90.0).coerceAtMost(2.6)
-            val score = lexical + kind.bonus + contextual +
+            val inflection = lang == "ru" && kind == Kind.DROPPED && restoresAdjective(s,word)
+            val score = lexical + kind.bonus + contextual + (if (inflection) 1.65 else 0.0) +
                 (if (word in words.phone) .45 else 0.0) +
                 (if (word.first()==s.first()) .30 else 0.0) +
                 (if (word.last()==s.last()) .12 else 0.0)
@@ -155,6 +206,19 @@ internal class TypingAssistant(
         if (length==3) return best.kind==Kind.SWAP && best.weight>1000000 && margin>1.0
         val cautious = level==T9Level.CAREFUL
         val active = level==T9Level.ACTIVE
+        if (lang == "ru" && !active) {
+            // Short chat words and names are easy to turn into unrelated words.
+            if (length==4 && best.kind!=Kind.REPEAT &&
+                (best.kind!=Kind.SWAP || s.first()!=best.word.first() || best.weight<20000)) return false
+            if (length<=6 && s.first()!=best.word.first() && best.kind !in SHORT_OK) return false
+            if (length<=6 && s.first()!=best.word.first() && best.kind==Kind.NEAR &&
+                (best.weight<1000 || best.word.length!=length)) return false
+            // The final consonant may encode a case ending or the start of the
+            // next word typed before a space. Never silently erase it.
+            if (best.word.length<length && best.kind!=Kind.REPEAT && best.word==s.dropLast(1) &&
+                s.last() in "бвгджзийклмнпрстфхцчшщ") return false
+            if (best.kind==Kind.DOUBLE) return false
+        }
         if (best.kind==Kind.DOUBLE) {
             return !cautious && (!title || active) && length>=(if(active) 8 else 9) &&
                 best.weight >= (if(active) 500 else 3000) && margin>2.0 &&
@@ -177,7 +241,16 @@ internal class TypingAssistant(
         val factor = (if(cautious) 6.0 else if(active) .38 else 1.0) *
             (if(title && best.kind!=Kind.SWAP && best.kind!=Kind.REPEAT) 1.8 else 1.0) *
             (if(lang=="en") 1.25 else 1.0)
-        if (best.weight<threshold*factor) return false
+        val inflected = lang=="ru" && best.kind==Kind.DROPPED && restoresAdjective(s,best.word)
+        val strongInternal = lang=="ru" && length>=8 && choices.size==1 &&
+            best.word.first()==s.first() && best.word.last()==s.last() &&
+            best.kind in STRONG_INTERNAL_EDITS
+        val minimum = when {
+            inflected -> 20
+            strongInternal -> 12
+            else -> threshold
+        }
+        if (best.weight<minimum*factor) return false
         val wantedGap = when (best.kind) {
             Kind.SWAP -> .44
             Kind.REPEAT -> .70
@@ -206,8 +279,17 @@ internal class TypingAssistant(
             val value=rendered(it)
             return TypingAdvice(value,listOf(value))
         }
-        if (recognized(s,lang) || words.valid[s] and 2 != 0) return TypingAdvice(recognized=true)
-        if (s in KEEP_LITERAL || s.contains('\'') || s.indices.any { i->i>=2 && s[i]==s[i-1] && s[i]==s[i-2] }) {
+        if (recognized(s,lang)) return TypingAdvice(recognized=true)
+        if (words.valid[s] and 2 != 0) {
+            // Some transpositions also occur in the surname-only index. A
+            // capitalized name or a valid ordinary word is always preserved.
+            if (lang=="ru" && !title && level!=T9Level.CAREFUL && s.length>=5) {
+                val swapped = words.targets.frequentInternalSwap(s,50000)
+                if (swapped!=null && SuggestedWords.allow(swapped)) return TypingAdvice(swapped,listOf(swapped))
+            }
+            return TypingAdvice(recognized=true)
+        }
+        if (s.contains('\'') || s.indices.any { i->i>=2 && s[i]==s[i-1] && s[i]==s[i-2] }) {
             return TypingAdvice(recognized=true)
         }
         if (layout && s.length>=4) {
@@ -224,6 +306,20 @@ internal class TypingAssistant(
             }
         }
         val single=words.targets.neighbors(s)
+        if (single.isEmpty() && lang=="ru" && s.length>=8) {
+            // The compact frequency index omits rare words. Try a single edit
+            // in the complete lexicon before guessing a frequent two-edit word.
+            val rare = words.valid.neighbors(s).filterValues { it and 1 != 0 }.keys
+                .filter { it !in words.fixes }
+            if (rare.isNotEmpty()) {
+                val exact = rare.singleOrNull()?.takeIf {
+                    !title && level!=T9Level.CAREFUL && it.first()==s.first() && it.last()==s.last() &&
+                        it !in NO_AUTOMATIC_TARGETS && s !in SUGGEST_ONLY &&
+                        reliableRareEdit(s,it) && SuggestedWords.allow(it)
+                }
+                return TypingAdvice(exact,rare.filter { SuggestedWords.allow(it) }.take(3).map(::rendered))
+            }
+        }
         val two=single.isEmpty() && s.length>=7
         val candidates=if(two) words.targets.twoEdits(s) else single
         val choices=rank(s,lang,before,words,candidates,two)
@@ -238,11 +334,16 @@ internal class TypingAssistant(
         private val EN_ROWS = listOf("qwertyuiop","asdfghjkl","zxcvbnm")
         private val CONFUSIONS = listOf("ао","иеэ","иы","её","сз","шщ","жш","тд","бп","фв","гк","ью","яа","ьъ","цт")
         private val SHORT_OK = setOf(Kind.SWAP,Kind.REPEAT,Kind.NEAR)
+        private val STRONG_INTERNAL_EDITS = setOf(Kind.SWAP,Kind.REPEAT,Kind.DROPPED)
+        private val ADJECTIVE_ENDINGS = setOf("ая","ую","ое","ые","ие","ых","их","ой","ей","ом","ем")
         private val SUGGEST_ONLY = setOf("hellp","danil","данил","данила","ксюша","вообщем","погда","терь","паути","рисунко","какава","perple","reciet")
         private val KEEP_LITERAL = setOf("pavel","misha","dima","kseniya","sasha","samsung","omgtka","kotlin",
             "android","iphone","github","openai","telegram","instagram","whatsapp","яндекс","телега","гугл","самсунг",
             "вконтакте","вконтакт","вотсап","ютуб","инстаграм","тикток","айпад","рилс","смайлик","чатик","мессенджер","разруливать","встречке","встречка","фильмец","геномов",
-            "плиз","прив","щас","спс","окей","спасибки","ага","лол","мда","пжл","кста","здарова","приветы","имхо","норм","пон")
+            "плиз","прив","щас","спс","окей","спасибки","ага","лол","мда","пжл","кста","здарова","приветы","имхо","норм","пон",
+            "постинг","стриминг","скрининг","мониторинг","тренинг","подрыхнуть",
+            "клава","мейк","пруф","алиас","инет","скрин","коммент","фикс","апдейт","багфикс",
+            "чтоль","штоль","чота","чёто","щасик","окейно","крутяк")
         private val NO_AUTOMATIC_TARGETS = setOf("убить","fuck","shit","bitch","dick","хуй","блядь","блять","сука","пизда")
     }
 }

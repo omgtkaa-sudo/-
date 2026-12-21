@@ -17,7 +17,29 @@ object TextUnits {
   if(last=='\''||last=='"'||last=='’')return text.dropLast(1).lastOrNull()?.let{it.isLetterOrDigit()||it in ")]}"}==true
   return true
  }
- fun sentenceStart(text: String): Boolean = text.isBlank() || text.trimEnd(' ', '\t', '\r').lastOrNull() in listOf('.', '!', '?', '\n')
+ fun sentenceStart(text:String):Boolean {
+  // Quotes and brackets can close one sentence or open the next one.
+  var i=text.lastIndex
+  while(i>=0) {
+   val c=text[i]
+   when {
+    c in "\n\r\u2028\u2029" -> return true
+    c.isWhitespace() || c in "«»“”„‘’\"'()[]{}" -> i--
+    c in "!?…！？。" -> return true
+    c=='.' -> {
+     // Keep the address being entered in its original case.
+     if(i==text.lastIndex) {
+      val token=text.takeLastWhile { !it.isWhitespace() }
+      if('@' in token || "://" in token || token.equals("www.",true))return false
+      if(text.getOrNull(i-1)?.isDigit()==true)return false
+     }
+     return true
+    }
+    else -> return false
+   }
+  }
+  return true
+ }
 }
 class Lexicon(context: Context) {
  data class Word(val text:String,val frequency:Long)
