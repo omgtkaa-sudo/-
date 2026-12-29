@@ -438,7 +438,7 @@ class DeviceTestRunner:Instrumentation(){
  }
  private fun snapshotSettings(prefs:SharedPreferences):Map<String,Any?> {
   val keys=listOf("theme","language","recent","hand","spellcheck","autocorrect",
-   "suggestions","haptic","personalWords","layoutCorrection","caps","period","smartSpacing","t9Level")
+   "suggestions","popup","haptic","personalWords","layoutCorrection","caps","period","smartSpacing","t9Level")
   val values=prefs.all
   return keys.associateWith{key->values[key].let{if(it is Set<*>)it.toSet() else it}}
  }
@@ -462,15 +462,93 @@ class DeviceTestRunner:Instrumentation(){
    if(service.isInputViewShown)service.panel.showKeys()
   }
  }
- fun capture(name:String){
-  if(noCapture)return
+ private fun copyPanel(headerOnly:Boolean=false):Bitmap {
+  check(avd && !noCapture)
   waitForIdleSync();SystemClock.sleep(150)
-  val source=main{check(ime.currentInputEditorInfo?.packageName==targetContext.packageName&&editor().hasFocus());val panel=ime.panel;val loc=IntArray(2);panel.getLocationInWindow(loc);ime.window!!.window!! to android.graphics.Rect(loc[0],loc[1],loc[0]+panel.width,loc[1]+panel.height)}
+  val source=main{
+   check(ime.currentInputEditorInfo?.packageName==targetContext.packageName&&editor().hasFocus())
+   val panel=ime.panel;val loc=IntArray(2);panel.getLocationInWindow(loc)
+   val height=if(headerOnly)panel.dp(42f).toInt() else panel.height
+   ime.window!!.window!! to android.graphics.Rect(loc[0],loc[1],loc[0]+panel.width,loc[1]+height)
+  }
   val bitmap=Bitmap.createBitmap(source.second.width(),source.second.height(),Bitmap.Config.ARGB_8888)
   val completed=java.util.concurrent.CountDownLatch(1);val result=java.util.concurrent.atomic.AtomicInteger(-1)
   PixelCopy.request(source.first,source.second,bitmap,{code->result.set(code);completed.countDown()},Handler(Looper.getMainLooper()))
   check(completed.await(3,java.util.concurrent.TimeUnit.SECONDS)&&result.get()==PixelCopy.SUCCESS){"Own-window capture failed"}
+  return bitmap
+ }
+ fun capture(name:String){
+  if(noCapture)return
+  val bitmap=copyPanel()
   File(output,"$name.png").outputStream().use{bitmap.compress(Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()
+ }
+ // Use only the synthetic editor on an opted-in emulator. Inspect the rendered
+ // glyph in memory, independently of the preview's own layout calculation.
+ private fun checkTopRowPreview(prefs:SharedPreferences){
+  check(avd && !noCapture)
+  main{prefs.edit().putString("theme","dark").putString("hand","center")
+   .putBoolean("popup",true).putBoolean("suggestions",false).commit()}
+  focus(language="ru")
+  main{ime.panel.forgetCandidates()}
+  for(key in listOf("й","н","х")){
+   val p=point(key)
+   val (expected,d)=main{
+    val loc=IntArray(2);ime.panel.getLocationOnScreen(loc)
+    (p.first-loc[0]) to ime.panel.density
+   }
+   val down=SystemClock.uptimeMillis()
+   try{
+    inject(MotionEvent.ACTION_DOWN,p,down)
+    val bitmap=copyPanel(headerOnly=true)
+    try{
+     val bounds=android.graphics.Rect()
+     var count=0
+     for(y in 0 until bitmap.height)for(x in 0 until bitmap.width){
+      val pixel=bitmap.getPixel(x,y)
+      if(android.graphics.Color.alpha(pixel)>245 &&
+         android.graphics.Color.red(pixel)>218 && android.graphics.Color.green(pixel)>218){
+       bounds.union(x,y,x+1,y+1);count++
+      }
+     }
+     check(count>=30*d*d && bounds.height()>=12*d && bounds.top>0 && bounds.bottom<bitmap.height){
+      "Missing or clipped preview for $key, ink=$count bounds=$bounds"
+     }
+     val offset=(bounds.exactCenterX()-expected)/d
+     check(kotlin.math.abs(offset)<=2f){"Preview for $key shifted by $offset dp, bounds=$bounds"}
+    }finally{bitmap.recycle()}
+   }finally{inject(MotionEvent.ACTION_CANCEL,p,down)}
+   check(main{activeKeys().pressed==null})
+   expect("")
+  }
+ }
+ private fun checkLiveContextCorrection(prefs:SharedPreferences,chat:Boolean=false){
+  val previous=snapshotSettings(prefs).filterKeys{it in setOf("caps","suggestions","spellcheck","autocorrect","t9Level")}
+  val field=main{activity.findViewById<EditText>(100)}
+  val originalType=main{field.inputType}
+  try{
+   if(chat)main{field.setRawInputType(0x2ac001)}
+   main{check(prefs.edit().putBoolean("caps",false).putBoolean("suggestions",true)
+    .putBoolean("spellcheck",true).putBoolean("autocorrect",true).putString("t9Level","balanced").commit())}
+   focus(language="ru")
+   if(chat)check(main{ime.currentInputEditorInfo?.inputType?.and(0x28000)==0x28000 && !ime.prose})
+   val raw="не нало"
+   for(c in raw){
+    val p=point(if(c==' ')"space" else c.toString())
+    val down=SystemClock.uptimeMillis()
+    inject(MotionEvent.ACTION_DOWN,p,down,burst=true)
+    inject(MotionEvent.ACTION_UP,p,down,burst=true)
+   }
+   expect(raw)
+   if(!chat)await("Only the second word is marked before Space"){main{
+    val text=editor().text
+    val marked=text.getSpans(0,text.length,android.text.style.SuggestionSpan::class.java)
+     .filter{it.flags and android.text.style.SuggestionSpan.FLAG_MISSPELLED!=0}
+    marked.size==1 && text.getSpanStart(marked.first())==3 && text.getSpanEnd(marked.first())==raw.length
+   }}
+   chooseCandidate("надо")
+   expect("не надо ")
+   check(main{editor().selectionStart==editor().length() && editor().selectionEnd==editor().length()})
+  }finally{main{if(chat)field.setRawInputType(originalType);restoreSettings(prefs,previous)}}
  }
  fun captureSettings(settings:Activity,name:String){
   if(noCapture)return
@@ -841,6 +919,17 @@ class DeviceTestRunner:Instrumentation(){
      check(spans.isEmpty()){"Independent spelling marks with keyboard check off: $spans"}
     }
     finally{main{ime.prefs.edit().putBoolean("spellcheck",original).commit()}}
+   }
+   if(avd && !noCapture && selectedCases.contains("D56"))
+    case("D56 Top row preview ink follows the left, middle and right keys"){checkTopRowPreview(prefs)}
+   if(selectedCases.contains("D57") || selectedCases.contains("D58")){
+    val previousNoCapture=noCapture
+    noCapture=true
+    try{
+     case("D57 Live contextual correction before Space in the test editor"){checkLiveContextCorrection(prefs)}
+     case("D58 Tap correction in a multiline chat field with conflicting flags"){checkLiveContextCorrection(prefs,true)}
+    }
+    finally{noCapture=previousNoCapture}
    }
    if(selectedCases.contains("D39"))case("D39 RuStore preview on an emulator only"){storeScreens()}
    case("D24 Grouped settings light dark and switch persistence"){

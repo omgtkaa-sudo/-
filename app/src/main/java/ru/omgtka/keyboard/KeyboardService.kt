@@ -40,6 +40,7 @@ open class KeyboardService:InputMethodService() {
   return true
  }
  private var sentenceField=false
+ private var manualCorrections=false
  private var movedCursor:Int?=null
  private var pendingCaseSync=false
  private var manualCase=false
@@ -196,6 +197,13 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
     InputType.TYPE_TEXT_VARIATION_URI,InputType.TYPE_TEXT_VARIATION_PERSON_NAME,InputType.TYPE_TEXT_VARIATION_FILTER
   ) && !privateField
   prose=normalText && type and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS==0
+  // Some multiline chat editors request autocorrection but disable platform
+  // suggestions. Offer local corrections on tap, without turning on prediction,
+  // gesture learning, automatic replacements or changes to spacing in that field.
+  manualCorrections=normalText && !prose &&
+    variation in listOf(InputType.TYPE_TEXT_VARIATION_NORMAL,InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE,
+      InputType.TYPE_TEXT_VARIATION_LONG_MESSAGE,InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT) &&
+    type and InputType.TYPE_TEXT_FLAG_MULTI_LINE!=0 && type and InputType.TYPE_TEXT_FLAG_AUTO_CORRECT!=0
   sentenceField=normalText && (prose || type and (InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE)!=0)
   manualCase=false;pendingCaseSync=false
   if(cls==InputType.TYPE_CLASS_NUMBER||cls==InputType.TYPE_CLASS_PHONE||cls==InputType.TYPE_CLASS_DATETIME)layer=1
@@ -347,7 +355,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  private fun undoCorrection(snapshot:CandidateContext,keepBoundary:Boolean):Boolean {
   val c=correction?:return false
   val ic=currentInputConnection?:return false
-  if(!c.matches(snapshot)||!prose||privateField)return false
+  if(!c.matches(snapshot)||(!prose && !manualCorrections)||privateField)return false
   val restored=android.text.SpannableStringBuilder(c.original)
   if(keepBoundary)restored.append(c.boundary)
   if(!replaceTail(ic,c.replacement+c.boundary,restored))return false
@@ -393,7 +401,10 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val prior=typedGap
   typedGap=null
   var prefix=s?.before?.takeLast(128)
-  if(prose && s!=null){
+  if(manualCorrections && s!=null && candidateGap?.matches(s)==true){
+   // A selected correction has already inserted its trailing space.
+   candidateGap=null;doubleSpaceTime=-1000L;lastSpace=null
+  }else if(prose && s!=null){
    if(candidateGap?.matches(s)==true){
     // Confirm the suggested space once, and allow a second tap to insert a period.
     lastSpace=candidateGap
@@ -497,7 +508,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
 
  private fun commitWordBoundary(boundary:String,snapshot:CandidateContext?=null){
   val ic=currentInputConnection?:return
-  val s=if(prose && !privateField)snapshot?:candidateContext() else null
+  val s=if((prose || manualCorrections && candidateGap!=null) && !privateField)snapshot?:candidateContext() else null
   val end=s?.end()
   val word=s?.let{TextUnits.wordBefore(it.before)}.orEmpty()
   val skip=rejectedAt(word,end) || s?.editingEarlierWord()==true
@@ -513,7 +524,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
    if(boundary!="\n")correction=previous?.copy(boundary=boundary)
    return
   }
-  if(s==null || end==null || word.isEmpty() || word.length>end || !s.canComplete() || skip) {
+  if(!prose || s==null || end==null || word.isEmpty() || word.length>end || !s.canComplete() || skip) {
    ic.commitText(boundary,1)
    return
   }
@@ -542,13 +553,13 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  // A tap after Space edits only the word behind that exact space. Never fall
  // through to ordinary completion, which would insert a second word here.
  internal fun pickCompleted(snapshot:CandidateContext,word:String,value:String){
-  if(privateField || !prose || voiceActive || gestureBusy || inputQueue.isNotEmpty() ||
+  if(privateField || (!prose && !manualCorrections) || voiceActive || gestureBusy || inputQueue.isNotEmpty() ||
      value.isBlank() || word.isBlank() || snapshot!=candidateContext() ||
      !snapshot.before.endsWith(word+" ") || !snapshot.canComplete() ||
      SpellingTarget.at(snapshot.before,snapshot.after)?.word!=word)return
   val end=snapshot.end()?:return
   if(value==word){
-   panel.setCandidates(lexicon?.nextWords(snapshot.before,lang).orEmpty(),false,snapshot=snapshot)
+   panel.setCandidates(if(prose)lexicon?.nextWords(snapshot.before,lang).orEmpty() else emptyList(),false,snapshot=snapshot)
    return
   }
   val ic=currentInputConnection?:return
@@ -568,7 +579,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   refresh()
  }
  fun pickCandidate(value:String){
-  if(privateField || !prose || value.isBlank())return
+  if(privateField || (!prose && !manualCorrections) || value.isBlank())return
   val ic=currentInputConnection?:return
   val snapshot=candidateContext()
   val end=snapshot.end()?:return
@@ -643,7 +654,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  }
  private fun collectCandidates(ticket:Int,generation:Int){
   if(!alive||ticket!=suggestionTicket||generation!=session||!::panel.isInitialized || gestureBusy)return
-  val current=if(prose && !privateField)candidateContext()else null
+  val current=if((prose || manualCorrections) && !privateField)candidateContext()else null
   if(pendingCaseSync && sentenceField && !manualCase && !privateField &&
       selectedStart==selectedEnd && inputQueue.isEmpty() && !drainScheduled){
    // A paste, app-side edit, or cursor move can change the next letter's case.
@@ -656,7 +667,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val snapshot=current?:run{panel.setCandidates(emptyList());return}
   val context=snapshot.before
   val prefix=TextUnits.wordBefore(context)
-  val predict=prefs.getBoolean("suggestions",true)
+  val predict=prose && prefs.getBoolean("suggestions",true)
   val checkSpelling=prefs.getBoolean("spellcheck",true)
   val options=typingSettings()
   val tail=layoutTail
@@ -673,12 +684,12 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val manual=replacements()
   if(prefix.isEmpty()){
    val next=if(predict)dictionary?.nextWords(context,lang)?:NextWords.predict(context,lang)else emptyList()
-   val original=if(predict)undo?.original?.toString() else null
+   val original=if(predict || manualCorrections)undo?.original?.toString() else null
    val row=if(original==null)next else listOf(original)+next.filter{it!=original}.take(2)
    val target=SpellingTarget.at(snapshot.before,snapshot.after)
    // Never put next-word buttons under the finger while a correction for
    // the same snapshot is still being decided.
-   val waitForReview=predict && checkSpelling && dictionary!=null && undo==null &&
+   val waitForReview=(predict || manualCorrections) && checkSpelling && dictionary!=null && undo==null &&
        target?.endFromCursor == -1 && snapshot.before.endsWith(" ") && snapshot.canComplete()
    if(!waitForReview)panel.setCandidates(row,false,snapshot=snapshot,undoFirst=original!=null)
    if(target!=null&&dictionary!=null && undo==null)worker.execute{
@@ -692,7 +703,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
      lastCandidateRender=renderKey
      if(waitForReview && errors.misspelled && errors.alternatives.isNotEmpty()){
       panel.setCandidates(listOf(target.word)+errors.alternatives.take(2),misspelled=true,
-       snapshot=snapshot,previousWord=target.word,canSave=PersonalWords.allowed(target.word))
+       snapshot=snapshot,previousWord=target.word,canSave=prose && PersonalWords.allowed(target.word))
      }else if(waitForReview)panel.setCandidates(row,false,snapshot=snapshot)
      scheduleSpelling(snapshot,errors)
     }}
@@ -704,7 +715,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val preceding=context.dropLast(prefix.length)
   val language=lang
   val dict=dictionary
-  val canRewrite=suffix.isEmpty() && snapshot.canComplete() && !snapshot.editingEarlierWord() &&
+  val canRewrite=prose && suffix.isEmpty() && snapshot.canComplete() && !snapshot.editingEarlierWord() &&
       CorrectionPolicy.plainToken(context) && !rejectedAt(word,snapshot.end())
   if(dict==null){
    val quick=t9Advice(null,word,language,preceding,options,tail)
@@ -729,7 +740,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
     lastCandidateRender=renderKey
     preparedAdvice=advice
     panel.setCandidates(result,misspelled=spelling.misspelled,snapshot=snapshot,
-     automatic=automatic,canSave=word !in manual && !options.personal.contains(ContextLanguageModel.normalize(word)) &&
+     automatic=automatic,canSave=prose && word !in manual && !options.personal.contains(ContextLanguageModel.normalize(word)) &&
        PersonalWords.allowed(word) && (spelling.misspelled || automatic!=null))
     scheduleSpelling(snapshot,spelling)
    }}
@@ -749,7 +760,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   styleWord(snapshot,target,SpellingResult.fromSuggestions(alternatives),snapshot.language)
  }
  private fun styleWord(snapshot:CandidateContext,target:SpellingTarget,review:SpellingResult,language:String) {
-  if(!alive || !prose || privateField || spellingEdit || gestureBusy || voiceActive ||
+  if(!alive || (!prose && !manualCorrections) || privateField || spellingEdit || gestureBusy || voiceActive ||
      !snapshot.selected.isNullOrEmpty() || snapshot.session!=session || snapshot.language!=lang)return
   val cursor=snapshot.cursor?:(selectedStart to selectedEnd)
   if(cursor.first<snapshot.before.length || cursor.first!=cursor.second)return

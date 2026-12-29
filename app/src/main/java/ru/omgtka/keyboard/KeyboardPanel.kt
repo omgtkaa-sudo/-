@@ -36,7 +36,15 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
  private var candidateContext:KeyboardService.CandidateContext?=null
  var candidateLayoutRevision=0;private set
  private var inlineViews=emptyList<View>()
- fun setInlineSuggestions(views:List<View>){inlineViews=views.take(3);if(::candidateRow.isInitialized&&emojiView==null&&!ime.voiceActive){candidateLayoutRevision++;candidateRow.removeAllViews();candidateButtons.clear();if(inlineViews.isNotEmpty())renderInlineSuggestions()}}
+ fun setInlineSuggestions(views:List<View>){
+  // An empty provider response must not erase the spelling row while typing.
+  if(views.isEmpty() && inlineViews.isEmpty())return
+  inlineViews=views.take(3)
+  if(::candidateRow.isInitialized&&emojiView==null&&!ime.voiceActive){
+   candidateLayoutRevision++;candidateRow.removeAllViews();candidateButtons.clear()
+   if(inlineViews.isNotEmpty())renderInlineSuggestions()
+  }
+ }
  fun forgetCandidates(){
   candidateRevision++
   completedWord=null
@@ -57,17 +65,35 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
  private var searchKeys:KeysView?=null
  private val previewBounds=Rect()
  override fun dispatchDraw(canvas:Canvas){
-  super.dispatchDraw(canvas)
-  val grid=if(emojiView!=null)searchKeys?:return else keys
-  val host=grid.parent as? ViewGroup?:return
-  if(host.parent!==this || grid.visibility!=VISIBLE || host.visibility!=VISIBLE ||
-     grid.pressed==null || grid.width==0 || grid.height==0)return
+  val grid=if(emojiView!=null)searchKeys else keys
+  val host=grid?.parent as? ViewGroup
+  if(grid==null || host==null || host.parent!==this || grid.visibility!=VISIBLE || host.visibility!=VISIBLE ||
+     grid.pressed==null || grid.width==0 || grid.height==0)return super.dispatchDraw(canvas)
   // Use the area above the keys without moving the editor, keyboard or touch targets.
   previewBounds.set(0,0,grid.width,grid.height)
   offsetDescendantRectToMyCoords(grid,previewBounds)
+  val box=grid.previewBox(previewBounds)?:return super.dispatchDraw(canvas)
+  val left=previewBounds.left+box.left
+  val right=previewBounds.left+box.right
+  val clip=canvas.save()
+  if(emojiView==null && previewBounds.top+box.top<candidateRow.bottom && candidateButtons.isNotEmpty()){
+   // Skip a covered label as a whole for this frame. Keep the row measured and
+   // do not touch button state, accessibility, or the layout of other words.
+   for(i in 0 until candidateRow.childCount){
+    val child=candidateRow.getChildAt(i)
+    val line=(child as? TextView)?.layout
+    val half=if(line!=null && line.lineCount>0 && child.tag!=1)
+     min(child.width*.5f,line.getLineWidth(0)*.5f+dp(3f)) else child.width*.5f
+    val center=candidateRow.left+child.left+child.width*.5f
+    if(center+half>left-dp(1f) && center-half<right+dp(1f))
+     canvas.clipOutRect(candidateRow.left+child.left,candidateRow.top,candidateRow.left+child.right,candidateRow.bottom)
+   }
+  }
+  super.dispatchDraw(canvas)
+  canvas.restoreToCount(clip)
   val save=canvas.save()
   canvas.translate(previewBounds.left.toFloat(),previewBounds.top.toFloat())
-  grid.drawKeyPreview(canvas,previewBounds.top.toFloat())
+  grid.drawKeyPreview(canvas,box)
   canvas.restoreToCount(save)
  }
  private val emojiTypeface by lazy { Typeface.createFromAsset(context.assets,"fonts/NotoColorEmoji.ttf") }
@@ -742,45 +768,79 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   if(swiping&&points.size>1){paint.color=panel.accent;paint.alpha=110;paint.strokeWidth=4*d;paint.strokeCap=Paint.Cap.ROUND;paint.style=Paint.Style.STROKE;strokePath.rewind();strokePath.moveTo(points[0].x,points[0].y);for(i in 1 until points.size){val a=points[i-1];val b=points[i];strokePath.quadTo(a.x,a.y,(a.x+b.x)/2,(a.y+b.y)/2)};strokePath.lineTo(points.last().x,points.last().y);c.drawPath(strokePath,paint);paint.alpha=255;paint.style=Paint.Style.FILL}
  }
  private fun alternativeCell()=min(34*d,width.toFloat()/alternatives.size.coerceAtLeast(1))
- internal fun drawKeyPreview(c:Canvas,above:Float){
+ private fun alternativeLeft(x:Float,cell:Float)=(x-cell/2).coerceIn(0f,max(0f,width-cell*alternatives.size))
+ private fun alternativeAt(slot:Int,anchor:Float,left:Float,cell:Float):Int{
+  // Keep the original letter above the finger when a long menu hits the edge.
+  val home=((anchor-left)/cell).toInt().coerceIn(0,alternatives.lastIndex)
+  return when{slot==home->0;slot<home->slot+1;else->slot}
+ }
+ private val letterInk=Rect()
+ internal fun previewBox(grid:Rect):RectF?{
+  val h=pressed?:return null
+  if(track || swiping)return null
+  val r=h.rect
+  val x=r.centerX()
+  val bottom=r.top-3*d
+  val top=max(2*d-grid.top,bottom-42*d)
+  if(top>=bottom)return null
+  if(alternatives.isNotEmpty()){
+   val cell=alternativeCell()
+   val left=alternativeLeft(x,cell)
+   scratch.set(left,top,left+cell*alternatives.size,bottom)
+  }else{
+   if(h.key.value.length!=1 || ime.privateField || !ime.prefs.getBoolean("popup",true))return null
+   // Fit the surface to the edge of the panel, not the one-handed grid.
+   // The letter stays on the key axis, even at the edge of a narrow screen.
+   val margin=1.5f*d
+   val room=min(grid.left+x,panel.width-grid.left-x)-margin
+   val half=room.coerceIn(16*d,23*d)
+   scratch.set(max(margin-grid.left,x-half),top,min(panel.width-grid.left-margin,x+half),bottom)
+  }
+  return scratch
+ }
+ internal fun drawKeyPreview(c:Canvas,bubble:RectF){
   val h=pressed?:return
-  if(track || swiping)return
   val dark=ime.dark()
   val ink=panel.ink
   val surface=panel.keyColor
-  val topLimit=2*d-above
   paint.style=Paint.Style.FILL
   paint.textAlign=Paint.Align.CENTER
+  val left=bubble.left
+  val top=bubble.top
+  val bottom=bubble.bottom
+  val x=h.rect.centerX()
+  keyShadow.color=if(dark)0x54000000 else 0x45545A68
+  val radius=min(bubble.width()*.3f,11*d)
+  c.drawRoundRect(left,top+1.4f*d,bubble.right,bottom+1.4f*d,radius,radius,keyShadow)
+  paint.color=if(dark)0xFF64656C.toInt()else surface
+  c.drawRoundRect(bubble,radius,radius,paint)
+  popupOutline.color=if(dark)0x3CFFFFFF else 0x3642495C
+  c.drawRoundRect(bubble,radius,radius,popupOutline)
   if(alternatives.isNotEmpty()){
    val cell=alternativeCell()
-   val w=cell*alternatives.size
-   val left=(h.rect.centerX()-cell/2).coerceIn(0f,max(0f,width-w))
-   val top=max(topLimit,h.rect.top-52*d)
-   val bottom=min(h.rect.top-2*d,top+48*d)
-   paint.color=surface
-   c.drawRoundRect(left,top,left+w,bottom,10*d,10*d,paint)
    paint.textSize=min(22*d,cell*.88f)
    val baseline=(top+bottom-paint.ascent()-paint.descent())/2
-   for((i,s)in alternatives.withIndex()){
-    if(i==altIndex){
+   for(i in alternatives.indices){
+    val index=alternativeAt(i,x,left,cell)
+    if(index==altIndex){
      paint.color=panel.accent
-     c.drawRoundRect(left+i*cell,top,left+(i+1)*cell,bottom,6*d,6*d,paint)
+     c.drawRoundRect(left+i*cell+d,top+d,left+(i+1)*cell-d,bottom-d,9*d,9*d,paint)
     }
-    paint.color=if(i==altIndex)if(dark)Color.BLACK else Color.WHITE else ink
-    c.drawText(s,left+(i+.5f)*cell,baseline,paint)
+    paint.color=if(index==altIndex)if(dark)Color.BLACK else Color.WHITE else ink
+    c.drawText(alternatives[index],left+(i+.5f)*cell,baseline,paint)
    }
-  }else if(h.key.value.length==1&&!ime.privateField&&ime.prefs.getBoolean("popup",true)){
-   val r=h.rect
-   val center=r.centerX().coerceIn(26*d,max(26*d,width-26*d))
-   val top=max(topLimit,r.top-46*d)
-   val bubble=scratch.apply{set(center-24*d,top,center+24*d,min(top+49*d,r.top+3*d))}
-   c.drawRoundRect(bubble.left,bubble.top+1.6f*d,bubble.right,bubble.bottom+1.6f*d,12*d,12*d,keyShadow)
-   paint.color=if(dark)0xFF64656C.toInt()else surface
-   c.drawRoundRect(bubble,12*d,12*d,paint)
-   popupOutline.color=if(dark)0x3CFFFFFF else 0x3642495C
-   c.drawRoundRect(bubble,12*d,12*d,popupOutline)
-   paint.color=ink;paint.textSize=31*d;paint.textAlign=Paint.Align.CENTER
-   c.drawText(h.key.label,center,bubble.centerY()-(paint.ascent()+paint.descent())/2,paint)
+  }else{
+   val label=h.key.label
+   paint.color=ink;paint.textSize=32*d;paint.textAlign=Paint.Align.LEFT
+   paint.getTextBounds(label,0,label.length,letterInk)
+   val room=2*(min(x-left,bubble.right-x)-2*d)
+   val scale=min(room/letterInk.width().coerceAtLeast(1),(bubble.height()-6*d)/letterInk.height().coerceAtLeast(1))
+   if(scale<1f){
+    paint.textSize*=scale.coerceAtLeast(.1f)
+    paint.getTextBounds(label,0,label.length,letterInk)
+   }
+   c.drawText(label,x-letterInk.exactCenterX(),bubble.centerY()-letterInk.exactCenterY(),paint)
+   paint.textAlign=Paint.Align.CENTER
   }
  }
  fun gestureLayout():GestureLayout {
@@ -946,7 +1006,13 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
     val i=e.findPointerIndex(pointer);if(i<0){invalidate();return true};touchX=e.getX(i);touchY=e.getY(i)
     if(track){val dx=((touchX-lastMoveX)/(11*d)).toInt();val dy=if(anchor==null)((touchY-lastMoveY)/(36*d)).toInt()else 0;if(dx!=0||dy!=0){ime.moveCursor(dx.coerceIn(-12,12),dy,anchor);lastMoveX+=dx*11*d;if(dy!=0)lastMoveY=touchY};return true}
     if(modifierUsed){invalidate();return true}
-    if(alternatives.isNotEmpty()){val cell=alternativeCell();val left=(pressed!!.rect.centerX()-cell/2).coerceIn(0f,max(0f,width-cell*alternatives.size));altIndex=((touchX-left)/cell).toInt().coerceIn(0,alternatives.lastIndex);invalidate();return true}
+    if(alternatives.isNotEmpty()){
+     val cell=alternativeCell()
+     val anchor=pressed?.rect?.centerX()?:return true
+     val left=alternativeLeft(anchor,cell)
+     altIndex=alternativeAt(((touchX-left)/cell).toInt().coerceIn(0,alternatives.lastIndex),anchor,left,cell)
+     invalidate();return true
+    }
     if(hypot(touchX-startX,touchY-startY)>14*d){
      touchHandler.removeCallbacks(hold)
      when{

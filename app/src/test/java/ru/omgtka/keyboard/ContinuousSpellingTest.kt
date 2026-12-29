@@ -84,6 +84,74 @@ class ContinuousSpellingTest {
         return (0 until row.childCount).map(row::getChildAt).firstOrNull{it.contentDescription==label}
     }
 
+    private fun typeAmbiguousPrefix(level:T9Level=T9Level.BALANCED){
+        ime.prefs.edit().putBoolean("caps",false).putString("t9Level",level.id).commit()
+        put("")
+        type("не нало")
+    }
+    @Test fun contextualCorrectionCanBeChosenBeforeSpaceAndUndoneWithDelete(){
+        typeAmbiguousPrefix();settle()
+        unchanged("не нало");marked(3 until 7)
+        assertEquals("надо",marks().single().suggestions.firstOrNull())
+        val revision=ime.panel.candidateLayoutRevision
+        ime.panel.setInlineSuggestions(emptyList())
+        assertEquals(revision,ime.panel.candidateLayoutRevision)
+        suggestion("надо")!!.performClick();settle()
+        unchanged("не надо ");marked()
+        key("delete");settle()
+        unchanged("не нало")
+    }
+    @Test fun contextualCorrectionOnSpaceDoesNotNeedAPauseAndCanBeUndone(){
+        typeAmbiguousPrefix();key("space");settle()
+        unchanged("не надо ");marked()
+        suggestion("Вернуть «нало»")!!.performClick();settle()
+        unchanged("не нало ");marked(3 until 7)
+    }
+    @Test fun carefulModeKeepsTheOriginalAndOffersTheCorrectionAfterSpace(){
+        typeAmbiguousPrefix(T9Level.CAREFUL);key("space");settle()
+        unchanged("не нало ");marked(3 until 7)
+        suggestion("надо")!!.performClick();settle()
+        unchanged("не надо ");marked()
+    }
+    @Test fun completingTheLongerWordClearsTheTemporaryMark(){
+        typeAmbiguousPrefix();settle()
+        marked(3 until 7)
+        type("ги");settle()
+        unchanged("не налоги");marked()
+        key("space");settle()
+        unchanged("не налоги ");marked()
+    }
+
+    @Test fun conflictingChatFlagsOfferOnlyExplicitCorrections(){
+        val chat=0x2ac001
+        ime.prefs.edit().putBoolean("caps",false).putBoolean("autocorrect",true).commit()
+        put("Нет, не ",type=chat);type("нало");settle()
+        unchanged("Нет, не нало")
+        val choice=suggestion("надо")
+        assertNotNull(choice)
+        choice!!.performClick();settle()
+        unchanged("Нет, не надо ")
+        key("delete");settle();unchanged("Нет, не нало")
+        key("space");settle();unchanged("Нет, не нало ")
+        suggestion("надо")!!.performClick();settle();unchanged("Нет, не надо ")
+        put("не ",type=chat);type("нало");key("space");settle()
+        unchanged("не нало ")
+        assertNotNull(suggestion("надо"))
+        put("не ",type=chat);type("налоги");settle()
+        unchanged("не налоги");assertNull(suggestion("надо"));marked()
+        for(variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,InputType.TYPE_TEXT_VARIATION_FILTER,
+            InputType.TYPE_TEXT_VARIATION_URI,InputType.TYPE_TEXT_VARIATION_PERSON_NAME)){
+            put("не нало",type=chat or variation);settle()
+            unchanged("не нало");assertNull(suggestion("надо"));marked()
+        }
+        put("не нало",type=normal or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);settle()
+        assertNull(suggestion("надо"));marked()
+        ime.prefs.edit().putBoolean("spellcheck",false).commit()
+        put("не нало",type=chat);settle()
+        assertNull(suggestion("надо"));marked()
+    }
+
     @Test fun completedTypoCanBeFixedOnceWithFormattingAndUndo(){
         ime.prefs.edit().putBoolean("autocorrect",false).commit()
         put("Вот ашибка")

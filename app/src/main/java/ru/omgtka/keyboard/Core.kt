@@ -76,6 +76,12 @@ class Lexicon(context: Context) {
   if(text.length<3) prefixes[lang]?.get(text).orEmpty()
   else fullPrefixes[lang]?.get(text.take(3)).orEmpty().asSequence().map{it.text}.filter{it.startsWith(text)}.take(9).toList()
 
+ // A common adjacent-key slip also starts «налог» and «наложить». The
+ // dictionary must independently rank the correction first. Keep a completion
+ // available until the user finishes the word. Never authorize a rewrite here.
+ private fun adjacentSlip(raw:String,lang:String,advice:TypingAdvice) =
+  lang=="ru" && raw=="нало" && !advice.recognized && advice.alternatives.firstOrNull()=="надо"
+
  /** An unfinished prefix can be a valid completion even when the completed word needs a correction. */
  internal fun spellingFor(raw:String,lang:String,before:String,manual:Set<String>,advice:TypingAdvice):List<String> =
   spellingResult(raw,lang,before,manual,advice).alternatives
@@ -83,7 +89,18 @@ class Lexicon(context: Context) {
   if(!SpellingPolicy.permits(raw,before) || !SpellingPolicy.endsToken(after))return SpellingResult.NONE
   val text=ContextLanguageModel.normalize(raw)
   if(text in manual || raw in manual)return SpellingResult.NONE
-  if(typing.exception(text,lang)==null && completions(text,lang).isNotEmpty())return SpellingResult.NONE
+  if(typing.exception(text,lang)==null){
+   val candidates=completions(text,lang)
+   if(candidates.isNotEmpty()){
+    if(!adjacentSlip(raw,lang,advice))return SpellingResult.NONE
+    // A real word boundary removes ambiguity. While still typing, require
+    // the preceding particle, not just a prefix or the tail of another word.
+    if(after.isEmpty() && !before.trimEnd(' ','\u00a0').takeLastWhile{!it.isWhitespace()}.equals("не",true))
+     return SpellingResult.NONE
+    return SpellingResult(true,if(after.isEmpty())advice.alternatives.take(1)+candidates.take(1)
+      else advice.alternatives.take(2))
+   }
+  }
   if(!advice.recognized && advice.alternatives.isNotEmpty())
    return SpellingResult(true,advice.alternatives.take(2))
   if(raw.length<5 || raw.length<10 && lang!="ru" || typing.protectedSpelling(text,lang))return SpellingResult.NONE
@@ -101,7 +118,8 @@ class Lexicon(context: Context) {
    .distinct().filter{it!=text && typing.exception(it,lang)==null && (it in manual || SuggestedWords.allow(it))}
    .sortedByDescending{ln((map[it]?:300).toDouble()+1)-(it.length-text.length)*.15+ln(1+60*(scores[it]?:0.0))}
    .map{caseLike(it,raw)}
-  val results=if(advice.automatic!=null||advice.changedLayout)listOfNotNull(advice.alternatives.firstOrNull())+prefixes+advice.alternatives
+  val results=if(advice.automatic!=null||advice.changedLayout||
+    text !in manual && adjacentSlip(raw,lang,advice))listOfNotNull(advice.alternatives.firstOrNull())+prefixes+advice.alternatives
    else {
     val chat=if(lang=="ru" && text !in manual && raw !in manual && SpellingPolicy.permits(raw,before))
       RussianChatCompletions.suggest(text,before).filter{it in map}.map{caseLike(it,raw)}

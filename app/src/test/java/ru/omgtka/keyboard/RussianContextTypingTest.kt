@@ -32,6 +32,7 @@ class RussianContextTypingTest {
     @Test fun contextCanResolveAnInternalSlipButNeverRewritesAnExistingWord() {
         for ((prefix, raw, expected) in listOf(
             Triple("не ", "бцду", "буду"),
+            Triple("не ", "нало", "надо"),
             Triple("даже ", "ствло", "стало"),
             Triple("уже ", "ствло", "стало"),
             Triple("на ", "энтущиащме", "энтузиазме")
@@ -45,9 +46,38 @@ class RussianContextTypingTest {
         assertNull(dictionary.correction("беду", "ru", "не "))
     }
 
+    @Test fun likelySlipSharesAPrefixWithValidLongerWords() {
+        val raw = "нало"
+        for (prefix in listOf("не ", "Не ", "не  ")) {
+            for (level in T9Level.entries) {
+                val advice = dictionary.advice(raw, "ru", prefix, level)
+                val live = dictionary.spellingResult(raw, "ru", prefix, emptySet(), advice)
+                assertTrue(live.misspelled)
+                assertEquals("надо", live.alternatives.first())
+                assertTrue(live.alternatives.last().startsWith(raw))
+                assertEquals("надо", dictionary.suggestionsFor(raw, "ru", emptySet(), prefix, advice).first())
+                val finished = dictionary.spellingResult(raw, "ru", prefix, emptySet(), advice, " ")
+                assertTrue(finished.misspelled)
+                assertEquals("надо", finished.alternatives.first())
+                assertFalse(dictionary.spellingResult(raw, "ru", prefix, setOf(raw), advice).misspelled)
+                for (suffix in listOf("г", ".ru", "_key")) {
+                    assertFalse(dictionary.spellingResult(raw, "ru", prefix, emptySet(), advice, suffix).misspelled)
+                }
+            }
+        }
+        for (prefix in listOf("", "мне ", "не\n", "@не ")) {
+            assertTrue(dictionary.spellingSuggestions(raw, "ru", prefix).isEmpty())
+        }
+        assertEquals("надо", dictionary.suggestions(raw, "ru").first())
+        for (word in listOf("налог", "налоги", "наложить", "надо", "мало", "НАЛО")) {
+            assertNull(word, dictionary.correction(word, "ru", "не "))
+            assertTrue(word, dictionary.spellingSuggestions(word, "ru", "не ").isEmpty())
+        }
+    }
+
     @Test fun handlesAndLinksAreExcludedFromContextRules() {
         for (prefix in listOf("@", "https://", "не #", "уже /")) {
-            for (raw in listOf("бцду", "ствло", "ещк", "энтущиащме")) {
+            for (raw in listOf("бцду", "ствло", "ещк", "энтущиащме", "нало")) {
                 assertNull(prefix + raw, dictionary.correction(raw, "ru", prefix))
             }
         }

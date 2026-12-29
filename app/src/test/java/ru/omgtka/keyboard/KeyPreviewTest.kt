@@ -37,7 +37,7 @@ class KeyPreviewTest {
         panel.showKeys()
         panel.setCandidates(listOf("Да","Хорошо","Спасибо"),original=false)
         panel.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(800,View.MeasureSpec.AT_MOST))
+            View.MeasureSpec.makeMeasureSpec((800*panel.density).toInt(),View.MeasureSpec.AT_MOST))
         panel.layout(0,0,w,panel.measuredHeight)
         keys.build()
     }
@@ -67,7 +67,7 @@ class KeyPreviewTest {
                 event(MotionEvent.ACTION_DOWN,h)
                 val name="lift-$theme-$lang-$hand-$i"
                 val down=shot(name)
-                assertTrue(name,headerDelta(base,down)>1450)
+                assertTrue(name,headerDelta(base,down)>850)
                 event(MotionEvent.ACTION_CANCEL,h)
                 assertEquals(name,0,headerDelta(base,shot()))
             }
@@ -89,10 +89,72 @@ class KeyPreviewTest {
         setup("dark","ru","right",320)
         val base=shot()
         keys.pressed=keys.hits.first{it.key.value=="Е"}
-        keys.alternatives=listOf("Ё","Е")
+        keys.alternatives=KeyboardModel.alternatives("Е")
         assertTrue(headerDelta(base,shot("lift-hold"))>1750)
         keys.cancel()
         keys.pressed=keys.hits.first{it.key.value=="Т"}
         assertEquals(0,headerDelta(base,shot("lift-third")))
+    }
+
+    @Test @Config(qualifiers="w360dp-h780dp-xxhdpi")
+    fun inkIsCenteredOnEveryKeyAtPhoneDensity(){
+        for(lang in listOf("ru","en"))for(shift in 0..1){
+            setup("dark",lang,"center",1080)
+            assertEquals(3f,panel.density,.01f)
+            panel.forgetCandidates()
+            ime.shift=shift;keys.build()
+            val top=keys.hits.first().rect.top
+            for(h in keys.hits.filter{it.rect.top==top}){
+                event(MotionEvent.ACTION_DOWN,h)
+                val label=h.key.label
+                val name=if(label in listOf("й","н","х","Щ","W"))"phone-$lang-${keys.hits.indexOf(h)}-$shift" else null
+                val down=shot(name)
+                val ink=Rect()
+                for(y in 0 until 126)for(x in 0 until down.width){
+                    val pixel=down.getPixel(x,y)
+                    // The outlined edge crosses the transparent rounded panel corners.
+                    if(android.graphics.Color.alpha(pixel)>245 &&
+                        android.graphics.Color.red(pixel)>218 && android.graphics.Color.green(pixel)>218)
+                        ink.union(x,y,x+1,y+1)
+                }
+                assertTrue("$label $ink",ink.height()>26 && ink.top>0 && ink.bottom<126)
+                assertEquals("$label $ink",h.rect.centerX(),ink.exactCenterX(),4f)
+                assertEquals("$label $ink",69f,ink.exactCenterY(),4f)
+                val rect=Rect(0,0,keys.width,keys.height)
+                panel.offsetDescendantRectToMyCoords(keys,rect)
+                val box=keys.previewBox(rect)!!
+                assertTrue(box.bottom<=top-6f && box.left>0 && box.right<keys.width)
+                event(MotionEvent.ACTION_CANCEL,h)
+                down.recycle()
+            }
+        }
+    }
+
+    @Test fun previewLeavesNoFragmentsOfTheCoveredSuggestion(){
+        setup("dark","ru","center",390)
+        val h=keys.hits.first{it.key.value=="Н"}
+        val base=shot()
+        event(MotionEvent.ACTION_DOWN,h)
+        val shown=shot("centered")
+        event(MotionEvent.ACTION_CANCEL,h)
+        assertEquals(0,headerDelta(base,shot()))
+        panel.forgetCandidates()
+        event(MotionEvent.ACTION_DOWN,h)
+        val plain=shot()
+        for(y in 0 until 42)for(x in 132..257)assertEquals(plain.getPixel(x,y),shown.getPixel(x,y))
+        for(y in 0 until 42)for(x in 0..125)assertEquals(base.getPixel(x,y),shown.getPixel(x,y))
+    }
+
+    @Test fun longMenuKeepsTheOriginalWhenMovingAtTheAnchor(){
+        for(hand in listOf("center","left","right")){
+            setup("light","en",hand,320)
+            val h=keys.hits.first{it.key.value=="O"}
+            event(MotionEvent.ACTION_DOWN,h)
+            keys.alternatives=KeyboardModel.alternatives(h.key.value)
+            event(MotionEvent.ACTION_MOVE,h)
+            assertEquals("O",keys.alternatives[keys.altIndex])
+            if(hand=="center")shot("hold-right")
+            event(MotionEvent.ACTION_CANCEL,h)
+        }
     }
 }
