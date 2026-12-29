@@ -452,8 +452,14 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  }
 
  /** Keep normal character formatting. Never duplicate suggestion, composing or clickable spans. */
- private fun formattedWord(ic:InputConnection,word:String,replacement:String,boundary:String):Pair<CharSequence,CharSequence>? {
-  val src=ic.getTextBeforeCursor(word.length,InputConnection.GET_TEXT_WITH_STYLES)?:word
+ private fun formattedWord(ic:InputConnection,word:String,replacement:String,boundary:String,existingGap:Boolean=false):Pair<CharSequence,CharSequence>? {
+  val src=if(existingGap){
+   val tail=ic.getTextBeforeCursor(word.length+1,InputConnection.GET_TEXT_WITH_STYLES)?:return null
+   if(!tail.endsWith(word+" "))return null
+   if(tail is android.text.Spanned && tail.getSpans(tail.length-1,tail.length,android.text.style.CharacterStyle::class.java)
+       .any{it !is android.text.style.SuggestionSpan})return null
+   tail.subSequence(0,tail.length-1)
+  }else ic.getTextBeforeCursor(word.length,InputConnection.GET_TEXT_WITH_STYLES)?:word
   if(!src.endsWith(word))return null
   if(src !is android.text.Spanned)return word to replacement+boundary
   val original=android.text.SpannableString(word)
@@ -533,6 +539,34 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   correction=Correction(styled.first,replacement,newEnd,boundary,s.after.take(24),preceding.takeLast(24),manual==null)
  }
  fun replacements():Map<String,String> {val o=runCatching{JSONObject(prefs.getString("replacements","{}")!!)}.getOrDefault(JSONObject());return o.keys().asSequence().associateWith{o.optString(it)}}
+ // A tap after Space edits only the word behind that exact space. Never fall
+ // through to ordinary completion, which would insert a second word here.
+ internal fun pickCompleted(snapshot:CandidateContext,word:String,value:String){
+  if(privateField || !prose || voiceActive || gestureBusy || inputQueue.isNotEmpty() ||
+     value.isBlank() || word.isBlank() || snapshot!=candidateContext() ||
+     !snapshot.before.endsWith(word+" ") || !snapshot.canComplete() ||
+     SpellingTarget.at(snapshot.before,snapshot.after)?.word!=word)return
+  val end=snapshot.end()?:return
+  if(value==word){
+   panel.setCandidates(lexicon?.nextWords(snapshot.before,lang).orEmpty(),false,snapshot=snapshot)
+   return
+  }
+  val ic=currentInputConnection?:return
+  val styled=formattedWord(ic,word,value," ",existingGap=true)?:return
+  if(snapshot!=candidateContext() || !replaceTail(ic,word+" ",styled.second))return
+  inputRevision++
+  lastSpelling=null
+  recentMarks.remove(end-word.length-1)
+  forgetCorrections()
+  doubleSpaceTime=-1000L
+  val left=snapshot.before.dropLast(word.length+1)
+  val newEnd=end-word.length+value.length
+  val suffix=snapshot.after.take(24)
+  correction=Correction(styled.first,value,newEnd," ",suffix,left.takeLast(24),true)
+  candidateGap=CandidateGap(newEnd,(left+value+" ").takeLast(48),suffix)
+  autoShift()
+  refresh()
+ }
  fun pickCandidate(value:String){
   if(privateField || !prose || value.isBlank())return
   val ic=currentInputConnection?:return
@@ -641,8 +675,12 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
    val next=if(predict)dictionary?.nextWords(context,lang)?:NextWords.predict(context,lang)else emptyList()
    val original=if(predict)undo?.original?.toString() else null
    val row=if(original==null)next else listOf(original)+next.filter{it!=original}.take(2)
-   panel.setCandidates(row,false,snapshot=snapshot,undoFirst=original!=null)
    val target=SpellingTarget.at(snapshot.before,snapshot.after)
+   // Never put next-word buttons under the finger while a correction for
+   // the same snapshot is still being decided.
+   val waitForReview=predict && checkSpelling && dictionary!=null && undo==null &&
+       target?.endFromCursor == -1 && snapshot.before.endsWith(" ") && snapshot.canComplete()
+   if(!waitForReview)panel.setCandidates(row,false,snapshot=snapshot,undoFirst=original!=null)
    if(target!=null&&dictionary!=null && undo==null)worker.execute{
     if(ticket!=suggestionTicket||generation!=session)return@execute
     val errors=if(checkSpelling) {
@@ -652,6 +690,10 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
     }else SpellingResult.NONE
     handler.post{if(alive&&ticket==suggestionTicket&&generation==session&&snapshot==candidateContext()){
      lastCandidateRender=renderKey
+     if(waitForReview && errors.misspelled && errors.alternatives.isNotEmpty()){
+      panel.setCandidates(listOf(target.word)+errors.alternatives.take(2),misspelled=true,
+       snapshot=snapshot,previousWord=target.word,canSave=PersonalWords.allowed(target.word))
+     }else if(waitForReview)panel.setCandidates(row,false,snapshot=snapshot)
      scheduleSpelling(snapshot,errors)
     }}
    } else lastCandidateRender=renderKey

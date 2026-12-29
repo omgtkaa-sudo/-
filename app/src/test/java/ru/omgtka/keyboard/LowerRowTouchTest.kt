@@ -293,4 +293,71 @@ class LowerRowTouchTest {
         touch(947f,488f,947f,488f)
         assertEquals("а\n",text)
     }
+
+    private fun tap(x:Float,y:Float=405f) = touch(x,y,x,y,move=false)
+
+    private fun trainLeft() {
+        repeat(8) { tap(if(it%2==0)285f else 375f,420f) }
+        typing.set("")
+    }
+
+    @Test fun consistentOffsetChangesOnlyNearHalfOfLetterGapOnThatSide() {
+        trainLeft()
+        tap(317f) // 2 px past the default split towards С
+        tap(322f) // still in the gap but beyond the 1.5 dp limit
+        tap(325f) // painted С
+        tap(677f) // the other thumb is unbiased
+        assertEquals("чссь",text)
+    }
+
+    @Test fun verticalOffsetPreservesPaintedKeysAndSpace() {
+        trainLeft()
+        tap(450f,327f) // 3 px below the split between П and М
+        tap(450f,340f)
+        tap(450f,488f)
+        assertEquals("пм ",text)
+    }
+
+    @Test fun settlingAfterAnAdaptedLandingStillWins() {
+        trainLeft()
+        touch(317f,405f,335f,405f)
+        assertEquals("с",text)
+    }
+
+    @Test fun gapsCannotTeachTheModelAndCancelledTapsDoNotCount() {
+        repeat(10) {
+            touch(317f,405f,345f,405f)
+            send(typing.single(MotionEvent.ACTION_DOWN,345f,405f))
+            send(typing.single(MotionEvent.ACTION_CANCEL,345f,405f))
+        }
+        typing.set("")
+        tap(313f)
+        assertEquals("ч",text)
+    }
+
+    @Test fun noAdaptationInPrivateFieldsOrAcrossInputSessions() {
+        trainLeft()
+        typing.ime.session++
+        tap(317f)
+        assertEquals("с",text)
+        trainLeft()
+        typing.ime.privateField=true
+        trainLeft()
+        tap(317f)
+        assertEquals("с",text)
+        typing.ime.privateField=false
+        tap(317f)
+        assertEquals("сс",text)
+    }
+
+    @Test fun batchedMoveHonoursFirstDecisiveLanding() {
+        val t=SystemClock.uptimeMillis()
+        send(MotionEvent.obtain(t,t,MotionEvent.ACTION_DOWN,317f,405f,0))
+        val move=MotionEvent.obtain(t,t+15,MotionEvent.ACTION_MOVE,298f,405f,0)
+        move.addBatch(t+28,334f,405f,1f,1f,0)
+        assertEquals(1,move.historySize)
+        send(move)
+        send(MotionEvent.obtain(t,t+40,MotionEvent.ACTION_UP,334f,405f,0))
+        assertEquals("ч",text)
+    }
 }

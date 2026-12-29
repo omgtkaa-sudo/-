@@ -64,7 +64,7 @@ class Lexicon(context: Context) {
  private val spatialDecoder=SpatialGestureDecoder()
  fun spatialGesture(points:List<GesturePoint>,layout:GestureLayout,lang:String)=spatialDecoder.decode(points,layout,dictionaries[lang].orEmpty()).map{it.word}.filter{SuggestedWords.allow(it)}
  fun count(lang:String)=dictionaries[lang]?.size?:0
- private val typing=TypingAssistant(context.assets,contextModel,indices)
+ private val typing=TypingAssistant(context.assets,contextModel,indices,fullPrefixes["ru"].orEmpty())
  fun known(word:String,lang:String)=typing.recognized(ContextLanguageModel.normalize(word),lang)
 
  internal fun advice(raw:String,lang:String,before:String="",level:T9Level=T9Level.BALANCED,layout:Boolean=true)=
@@ -86,7 +86,7 @@ class Lexicon(context: Context) {
   if(typing.exception(text,lang)==null && completions(text,lang).isNotEmpty())return SpellingResult.NONE
   if(!advice.recognized && advice.alternatives.isNotEmpty())
    return SpellingResult(true,advice.alternatives.take(2))
-  if(raw.length<10 || typing.protectedSpelling(text,lang))return SpellingResult.NONE
+  if(raw.length<5 || raw.length<10 && lang!="ru" || typing.protectedSpelling(text,lang))return SpellingResult.NONE
   return if(unknownSpelling.matches(raw,lang,before,manual,advice,after)) SpellingResult(true) else SpellingResult.NONE
  }
  fun spellingSuggestions(raw:String,lang:String,before:String="",manual:Set<String> = emptySet()):List<String> =
@@ -102,7 +102,12 @@ class Lexicon(context: Context) {
    .sortedByDescending{ln((map[it]?:300).toDouble()+1)-(it.length-text.length)*.15+ln(1+60*(scores[it]?:0.0))}
    .map{caseLike(it,raw)}
   val results=if(advice.automatic!=null||advice.changedLayout)listOfNotNull(advice.alternatives.firstOrNull())+prefixes+advice.alternatives
-   else prefixes+advice.alternatives
+   else {
+    val chat=if(lang=="ru" && text !in manual && raw !in manual && SpellingPolicy.permits(raw,before))
+      RussianChatCompletions.suggest(text,before).filter{it in map}.map{caseLike(it,raw)}
+     else emptyList()
+    chat+prefixes+advice.alternatives
+   }
   return results.filter{it!=raw}.distinct().take(2)
  }
  fun suggestions(raw:String,lang:String,manual:Set<String> = emptySet(),before:String=""):List<String> =

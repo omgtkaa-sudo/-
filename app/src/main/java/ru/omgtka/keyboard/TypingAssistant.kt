@@ -70,7 +70,8 @@ internal object CommonCorrections {
 internal class TypingAssistant(
     assets: AssetManager,
     private val context: ContextLanguageModel,
-    private val frequencies: Map<String,Map<String,Long>>
+    private val frequencies: Map<String,Map<String,Long>>,
+    private val russianPrefixes: Map<String,List<Lexicon.Word>> = emptyMap()
 ) {
     private class Vocabulary(assets: AssetManager, language: String) {
         val valid = CompactDictionary(assets, "valid-$language", language=="ru")
@@ -141,7 +142,10 @@ internal class TypingAssistant(
         SWAP(2.35), REPEAT(1.95), NEAR(1.52), SOUND(1.30),
         DROPPED(0.90), EXTRA(0.48), OTHER(0.0), DOUBLE(-2.10)
     }
-    private data class Match(val word: String, val weight: Int, val kind: Kind, val score: Double)
+    private data class Match(
+        val word: String, val weight: Int, val kind: Kind, val score: Double,
+        val supported: Boolean = false
+    )
 
     // In a long adjective with a missing vowel, retaining the entire stem and
     // matching another dictionary form is stronger evidence than raw popularity.
@@ -161,6 +165,42 @@ internal class TypingAssistant(
         val x1 = rows[y].indexOf(a) + (rows[0].length-rows[y].length)*.5
         val x2 = rows[z].indexOf(b) + (rows[0].length-rows[z].length)*.5
         return abs(x1-x2) <= 1.0
+    }
+
+    // Keep an earlier completion available after adjacent key slips. The prefix
+    // buckets are already sorted by frequency. Never search the full vocabulary
+    // or use an unfinished completion as an automatic replacement.
+    private fun nearCompletion(s: String, top: Match?): String? {
+        if (s.length !in 6..16 || top != null && top.kind != Kind.DOUBLE &&
+            (top.word.startsWith(s.take(3)) || top.weight >= 3000)) return null
+        val bucket = russianPrefixes[s.take(3)] ?: return null
+        var best: String? = null
+        var score = Double.NEGATIVE_INFINITY
+        for (i in 0 until minOf(48,bucket.size)) {
+            val (word,weight) = bucket[i]
+            if (weight < 500) break
+            if (word.length !in s.length..s.length+1 || word == top?.word ||
+                word in ru.fixes || !SuggestedWords.allow(word)) continue
+            val slips = adjacentSlips(s,word)
+            if (slips !in 1..2 || slips+word.length-s.length < 2) continue
+            if (top != null && (top.kind != Kind.DOUBLE || top.word.startsWith(s.take(3))) &&
+                weight < 3L * top.weight) continue
+            val value = ln(weight.toDouble()) - slips - .65*(word.length-s.length)
+            if (value > score) {
+                best = word
+                score = value
+            }
+        }
+        return best
+    }
+
+    private fun adjacentSlips(s: String, word: String): Int {
+        var slips = 0
+        for (i in s.indices) {
+            if (s[i] == word[i]) continue
+            if (++slips > 2 || !neighbor(s[i],word[i],"ru")) return -1
+        }
+        return slips
     }
 
     private fun kind(s: String,word: String,lang: String): Kind {
@@ -186,23 +226,30 @@ internal class TypingAssistant(
     ): List<Match> {
         if (candidates.isEmpty()) return emptyList()
         val support = if (before.isBlank()) emptyList() else context.ranked(before,lang)
+        val previous = if (lang=="ru" && before.isNotBlank())
+            TextUnits.wordBefore(before.trimEnd()).lowercase() else ""
         return candidates.map { (word,weight) ->
             val kind = if(two) Kind.DOUBLE else kind(s,word,lang)
             val contextScore = support.firstOrNull { it.word==word }?.score ?: 0.0
             val lexical = ln(1.0+weight)*.62
-            val contextual = ln(1.0+contextScore*90.0).coerceAtMost(2.6)
+            // The public model retains only the six most common followers.
+            // Give frequent verb forms a second signal after negation, etc.
+            val phrase = lang=="ru" && s.length in 4..6 && kind==Kind.NEAR &&
+                word.length==s.length && word.first()==s.first() && word.last()==s.last() &&
+                (word in VERBS_AFTER_PARTICLE[previous].orEmpty() || contextScore >= .012)
+            val contextual = if (phrase) 2.15 else ln(1.0+contextScore*90.0).coerceAtMost(2.6)
             val inflection = lang == "ru" && kind == Kind.DROPPED && restoresAdjective(s,word)
             val score = lexical + kind.bonus + contextual + (if (inflection) 1.65 else 0.0) +
                 (if (word in words.phone) .45 else 0.0) +
                 (if (word.first()==s.first()) .30 else 0.0) +
                 (if (word.last()==s.last()) .12 else 0.0)
-            Match(word,weight,kind,score)
+            Match(word,weight,kind,score,phrase)
         }.sortedWith(compareByDescending<Match> { it.score }.thenBy { it.word })
     }
 
     /** Confidence depends on ambiguity, kind, word length and competing words, not only frequency. */
     private fun accept(
-        s: String, lang: String, title: Boolean, level: T9Level, choices: List<Match>
+        s: String, lang: String, title: Boolean, level: T9Level, choices: List<Match>, before: String
     ): Boolean {
         val best = choices.firstOrNull() ?: return false
         val length = s.length
@@ -211,6 +258,22 @@ internal class TypingAssistant(
         if (length==3) return best.kind==Kind.SWAP && best.weight>1000000 && margin>1.0
         val cautious = level==T9Level.CAREFUL
         val active = level==T9Level.ACTIVE
+        // A phrase boost can reorder suggestions, but must not push an
+        // ambiguous short word over the careful-mode confidence threshold.
+        if (cautious && best.supported && choices.size > 1) return false
+        if (lang=="ru" && !cautious && !title) {
+            if (best.supported && best.weight>=15000 && margin>=2.4) return true
+            // A repeated slip on the same pair of keys inside a long word
+            // is much less ambiguous than two arbitrary edits.
+            if (best.kind==Kind.DOUBLE && length>=9 && choices.size==1 &&
+                best.word.length==length && best.weight>=12 &&
+                s.regionMatches(0,best.word,0,3) && best.word.endsWith(s.takeLast(2)) &&
+                adjacentSlips(s,best.word)==2 && TextUnits.wordBefore(before.trimEnd()).lowercase() in PREPOSITIONS) {
+                val first=s.indices.first { s[it]!=best.word[it] }
+                val last=s.indices.last { s[it]!=best.word[it] }
+                if (s[first]==s[last] && best.word[first]==best.word[last]) return true
+            }
+        }
         if (lang == "ru" && !active) {
             // Short chat words and names are easy to turn into unrelated words.
             if (length==4 && best.kind!=Kind.REPEAT &&
@@ -328,13 +391,35 @@ internal class TypingAssistant(
         val two=single.isEmpty() && s.length>=7
         val candidates=if(two) words.targets.twoEdits(s) else single
         val choices=rank(s,lang,before,words,candidates,two)
+        // Two spellings of the same high-frequency adverb are not competing
+        // meanings. A rare transposition can exist in the full index. Require
+        // both variants to lead and outweigh every competing form by 1000x.
+        if (lang=="ru" && s.length==3 && s.startsWith("ещ") && neighbor(s.last(),'е',lang) &&
+            choices.size>=2 && choices[0].word in ADVERB_FORMS && choices[1].word in ADVERB_FORMS &&
+            choices.drop(2).all { it.weight*1000L < minOf(choices[0].weight,choices[1].weight) }) {
+            val preferred=rendered("ещё")
+            return TypingAdvice(preferred.takeUnless { level==T9Level.CAREFUL },listOf(preferred,rendered("еще")))
+        }
         // A filtered first choice must never cause the runner-up to be auto-accepted.
         val values=choices.asSequence().filter{SuggestedWords.allow(it.word)}.take(3).map{rendered(it.word)}.toList()
-        val accepted=if(accept(s,lang,title,level,choices)&&SuggestedWords.allow(choices.first().word)) rendered(choices.first().word) else null
+        val accepted=if(accept(s,lang,title,level,choices,before)&&SuggestedWords.allow(choices.first().word)) rendered(choices.first().word) else null
+        if (lang=="ru" && accepted==null) {
+            val completion=nearCompletion(s,choices.firstOrNull())
+            if (completion!=null) return TypingAdvice(alternatives=(listOf(rendered(completion))+values).distinct().take(3))
+        }
         return TypingAdvice(accepted,values)
     }
 
     companion object {
+        private val ADVERB_FORMS = setOf("еще","ещё")
+        private val PREPOSITIONS = setOf("на","в","о","об","при","с","по","из","без","для","к","от")
+        private val VERBS_AFTER_PARTICLE = mapOf(
+            "не" to setOf("буду","будет","будем","хочу","могу","могла","надо","знаю","делай","стали"),
+            "даже" to setOf("стал","стала","стало","стали","было","можно","хочу","знаю","видел"),
+            "уже" to setOf("стал","стала","стало","стали","было","были","еду","знаю","видел"),
+            "сразу" to setOf("стал","стала","стало","стали","видно","понял","сказал"),
+            "скоро" to setOf("буду","будет","будем","станет","приду")
+        )
         private val RU_ROWS = listOf("йцукенгшщзх","фывапролджэ","ячсмитьбю")
         private val EN_ROWS = listOf("qwertyuiop","asdfghjkl","zxcvbnm")
         private val CONFUSIONS = listOf("ао","иеэ","иы","её","сз","шщ","жш","тд","бп","фв","гк","ью","яа","ьъ","цт")

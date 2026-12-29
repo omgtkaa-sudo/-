@@ -6,6 +6,8 @@
 
 **[Скачать APK 0.16 для Android](https://github.com/omgtkaa-sudo/-/raw/refs/heads/main/releases/0.16/Keyboard-omg_tka-0.16-RuStore.apk)** · [О выпуске](releases/0.16/) · [Вопросы и ответы](docs/rustore/README.md) · [Конфиденциальность](https://omgtka-keyboard-privacy.omg-tkaa.chatgpt.site/)
 
+В исходниках после 0.16 расширен словарь разговорных слов. Если опечатка осталась после пробела, исправление можно выбрать до ввода следующего слова. В промежутках между буквами клавиатура учитывает среднее смещение нажатий отдельно для каждой стороны. Эта подстройка действует в текущем поле, без записи текста и истории касаний. Установщик 0.16 остаётся прежним.
+
 <p>
   <a href="docs/rustore/screenshots/01-typing.png"><img alt="Русская раскладка и исправление слова" width="23%" src="docs/rustore/screenshots/01-typing.png"></a>
   <a href="docs/rustore/screenshots/02-emoji.png"><img alt="Панель эмодзи Fluent 3D" width="23%" src="docs/rustore/screenshots/02-emoji.png"></a>

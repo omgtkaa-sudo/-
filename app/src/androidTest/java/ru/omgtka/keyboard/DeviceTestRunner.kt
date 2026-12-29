@@ -624,6 +624,31 @@ class DeviceTestRunner:Instrumentation(){
    case("D16 Native family emoji is one deletion"){focus(value="a👨‍👩‍👧‍👦");tap("delete");expect("a")}
    case("D17 Emoji search stays out of host editor"){focus(language="ru");tap("emoji");waitForIdleSync();val label=main{descendants(ime.panel).filterIsInstance<TextView>().first{it.text.toString().contains("Поиск эмодзи")}};tapView(label);val search=main{descendants(ime.panel).filterIsInstance<KeysView>().first{it.customKey!=null&&it.isShown}};for(ch in "кот"){val p=main{val h=search.hits.first{it.key.value==ch.toString()};val loc=IntArray(2);search.getLocationOnScreen(loc);h.rect.centerX()+loc[0] to h.rect.centerY()+loc[1]};val down=SystemClock.uptimeMillis();inject(0,p,down);inject(1,p,down)};check(text().isEmpty());val grid=main{descendants(ime.panel).filterIsInstance<GridView>().first()};await("emoji search results"){main{grid.childCount>0}};tapView(main{grid.getChildAt(0)});await("selected search emoji"){text().isNotEmpty()};capture("emoji-search")}
    case("D18 Context continuation preserves previous words"){focus(value="thank you ");chooseCandidate("for");expect("thank you for ")}
+   case("D53 Tap a correction after Space, undo and keep punctuation attached"){
+    val original=main{ime.prefs.getBoolean("autocorrect",true)}
+    try{
+     main{ime.prefs.edit().putBoolean("autocorrect",false).putBoolean("suggestions",true).putBoolean("spellcheck",true).commit()}
+     focus(language="ru",value="Вот ашибка")
+     tap("space");expect("Вот ашибка ")
+     chooseCandidate("ошибка");expect("Вот ошибка ")
+     chooseCandidate("Вернуть «ашибка»");expect("Вот ашибка ")
+     chooseCandidate("ошибка");expect("Вот ошибка ")
+     tap("layer");tap(".");expect("Вот ошибка.")
+    }finally{main{ime.prefs.edit().putBoolean("autocorrect",original).commit()}}
+   }
+   case("D54 Correct a short typo and preserve the original on undo"){
+    main{ime.prefs.edit().putBoolean("autocorrect",true).putBoolean("suggestions",true).commit()}
+    focus(language="ru",value="И ещк")
+    tap("space");expect("И ещё ")
+    tap("delete");expect("И ещк")
+    tap("space");expect("И ещк ")
+   }
+   case("D55 Contextual chat completions and conservative multi-key errors"){
+    focus(language="ru",value="Согоаче")
+    chooseCandidate("Согласен");expect("Согласен ")
+    focus(language="ru",value="Ставил лайк")
+    chooseCandidate("лайки");expect("Ставил лайки ")
+   }
    case("D33 T9 sentence capitals punctuation and undo"){
     main{ime.prefs.edit().putBoolean("autocorrect",true).putBoolean("suggestions",true).commit()}
     focus(value="Thsi");tap("space");expect("This ");tap("delete");expect("Thsi")

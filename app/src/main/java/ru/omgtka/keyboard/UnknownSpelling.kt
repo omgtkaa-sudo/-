@@ -13,7 +13,8 @@ internal class UnknownSpelling(dictionaries: Map<String, List<Lexicon.Word>>) {
         raw: String, lang: String, before: String, manual: Set<String>,
         advice: TypingAdvice, after: String = ""
     ): Boolean {
-        if (raw.length !in 10..32 || advice.automatic != null || advice.changedLayout ||
+        if (raw.length !in 5..32 || raw.length < 10 && lang != "ru" ||
+            advice.automatic != null || advice.changedLayout ||
             advice.alternatives.isNotEmpty()) return false
         val groups = when (lang) {
             "ru" -> russian
@@ -71,6 +72,8 @@ internal class UnknownSpelling(dictionaries: Map<String, List<Lexicon.Word>>) {
             var independent = 0
             var lastEnd = 0
             var stretched = false
+            var brokenOnset = false
+            var misplacedSign = false
             for (i in word.indices) {
                 val ch = word[i]
                 val letter = index(ch)
@@ -84,7 +87,14 @@ internal class UnknownSpelling(dictionaries: Map<String, List<Lexicon.Word>>) {
                 }
                 letters = letters or (1 shl letter)
                 code = ((code shl 5) or letter) and 0x7fff
+                if (first == 'а' && i > 0 && ch in "ьъ" && word[i - 1] in VOWELS) misplacedSign = true
                 if (++length < 3 || (bits[code ushr 6] and (1L shl (code and 63))) != 0L) continue
+                // A rare initial cluster alone is weak evidence. Require four
+                // different consonants before the first vowel as well. Familiar
+                // clusters such as встр- and вспл- pass the trigram check above.
+                if (first == 'а' && i == 2 && word[4] in VOWELS &&
+                    (0..3).all { word[it] in CONSONANTS } && letters.countOneBits() == 3 &&
+                    word[3] != word[0] && word[3] != word[1] && word[3] != word[2]) brokenOnset = true
                 missing++
                 if (length - lastEnd >= 3) {
                     independent++
@@ -94,10 +104,19 @@ internal class UnknownSpelling(dictionaries: Map<String, List<Lexicon.Word>>) {
             // TypingAssistant also treats every stretched word as recognized.
             // Actual dictionary hits were already excluded by the caller.
             if (recognized && !stretched) return false
+            // For Russian, a sign after a vowel plus another independent
+            // unobserved group is stronger evidence than sparsity alone.
+            if (!stretched && letters.countOneBits() >= 5 &&
+                (brokenOnset || misplacedSign && independent >= 2)) return true
             // A single typo can spoil three overlapping groups. Require damage
             // in at least three disjoint groups and across much of the word.
             return length >= 10 && letters.countOneBits() >= 5 && independent >= 3 &&
                 missing >= 6 && missing * 10 >= (length - 2) * 3
+        }
+
+        private companion object {
+            const val VOWELS = "аеёиоуыэюя"
+            const val CONSONANTS = "бвгджзклмнпрстфхцчшщ"
         }
     }
 }

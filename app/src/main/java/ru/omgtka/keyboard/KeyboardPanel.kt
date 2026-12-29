@@ -25,6 +25,8 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
  private val candidateButtons=ArrayList<TextView>()
  private var candidateValues=emptyList<String>()
  private var candidateUndo=false
+ private var completedWord:String?=null
+ private var candidateRevision=0
  private var candidateCanSave=false
  private var candidateAddSlot=false
  private val regularCandidateFont=Typeface.create("sans-serif",Typeface.NORMAL)
@@ -36,6 +38,8 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
  private var inlineViews=emptyList<View>()
  fun setInlineSuggestions(views:List<View>){inlineViews=views.take(3);if(::candidateRow.isInitialized&&emojiView==null&&!ime.voiceActive){candidateLayoutRevision++;candidateRow.removeAllViews();candidateButtons.clear();if(inlineViews.isNotEmpty())renderInlineSuggestions()}}
  fun forgetCandidates(){
+  candidateRevision++
+  completedWord=null
   candidateContext=null
   candidateValues=emptyList()
   candidateButtons.clear()
@@ -120,6 +124,18 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
  }
  fun shape(color:Int,r:Float=9f)=GradientDrawable().apply{setColor(color);cornerRadius=dp(r)}
  fun button(label:String,fitLabel:Boolean=false,action:()->Unit):TextView=object:TextView(context){
+  private var downRevision=-1
+  override fun dispatchTouchEvent(event:MotionEvent):Boolean{
+   if(fitLabel){
+    if(event.actionMasked==MotionEvent.ACTION_DOWN)downRevision=candidateRevision
+    else if(downRevision!=candidateRevision){
+     val cancel=MotionEvent.obtain(event)
+     try{cancel.action=MotionEvent.ACTION_CANCEL;super.dispatchTouchEvent(cancel)}finally{cancel.recycle()}
+     return true
+    }
+   }
+   return super.dispatchTouchEvent(event)
+  }
   // The prediction strip is measured in a weighted row. Resolve font size in that
   // same pass so the very first frame after a keystroke already shows the word.
   override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
@@ -171,13 +187,20 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
  fun setCandidates(
   values:List<String>, original:Boolean=true, misspelled:Boolean=false,
   snapshot:KeyboardService.CandidateContext?=null, automatic:String?=null,
-  undoFirst:Boolean=false,canSave:Boolean=false
+  undoFirst:Boolean=false,canSave:Boolean=false,previousWord:String?=null
  ){
   if(ime.voiceActive||emojiView!=null)return
   if(inlineViews.isNotEmpty()){renderInlineSuggestions();return}
-  candidateValues=values.take(3)
+  val displayed=values.take(3)
+  if(candidateValues!=displayed || candidateContext!=snapshot || completedWord!=previousWord ||
+     candidateUndo!=undoFirst || candidateCanSave!=(canSave && original)){
+   candidateRevision++
+   candidateButtons.forEach{it.cancelLongPress();it.cancelPendingInputEvents()}
+  }
+  candidateValues=displayed
   candidateContext=if(candidateValues.isEmpty())null else snapshot?:ime.candidateContext()
   candidateUndo=undoFirst
+  completedWord=previousWord
   candidateCanSave=canSave && original
   candidateAddSlot=candidateCanSave && candidateValues.size==2
   if(candidateValues.isEmpty()){
@@ -197,6 +220,11 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
      if(candidateContext!=ime.candidateContext()){ime.refreshCandidates()}
      else if(i==0 && candidateUndo)ime.restoreOriginal()
      else if(i==2 && candidateAddSlot)ime.keepPersonalWord(candidateValues.first())
+     else if(completedWord!=null){
+      val snapshot=candidateContext
+      val value=candidateValues.getOrNull(i)
+      if(snapshot!=null && value!=null)ime.pickCompleted(snapshot,completedWord!!,value)
+     }
      else candidateValues.getOrNull(i)?.let{ime.pickCandidate(it)}
     }.apply{
      maxLines=1;includeFontPadding=false
@@ -468,6 +496,34 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private data class LayoutState(val width:Int,val height:Int,val language:String,val layer:Int,val shift:Int,val input:InputLayout,val enter:String,val custom:Boolean)
  private var layoutState:LayoutState?=null
  private val hitDetector=KeyHitDetector<Hit>()
+ private val touchBias=TouchBias()
+ private var biasSession=-1
+ private var learnFromDown=false
+ private fun normalTyping()=customKey==null && keyLayer==0 && ime.prose && !ime.privateField &&
+   ime.inputLayout.kind==InputKind.TEXT
+ private fun beginContact() {
+  if(biasSession!=ime.session || !normalTyping())touchBias.reset()
+  biasSession=ime.session
+  if(normalTyping())touchBias.begin(touchStarted)
+ }
+ private fun learnTap(hit:Hit,x:Float,y:Float) {
+  if(!normalTyping() || biasSession!=ime.session || hit.key.value.singleOrNull()?.isLetter()!=true)return
+  val r=hit.rect
+  touchBias.observe(x<width*.5f,x-r.centerX(),y-r.centerY(),r.width(),r.height())
+ }
+ private fun letterInGap(first:Hit,x:Float,y:Float):Hit {
+  if(!normalTyping() || biasSession!=ime.session || x !in 0f..width.toFloat())return first
+  val r=first.rect
+  val horizontal=y in r.top..r.bottom
+  // Neither painted surfaces nor diagonal intersections are ambiguous here.
+  if(horizontal==(x in r.left..r.right))return first
+  val offset=touchBias.adjustment(x<width*.5f,horizontal,d)
+  if(offset==0f)return first
+  val other=if(horizontal)nearest(x-offset,y) else nearest(x,y-offset)
+  if(other==null || other===first || other.key.value.singleOrNull()?.isLetter()!=true)return first
+  val a=other.rect
+  return if(horizontal && y in a.top..a.bottom || !horizontal && x in a.left..a.right)other else first
+ }
  private data class ReleaseFeedback(val rect:RectF,val started:Long)
  private val releaseFeedback=ArrayList<ReleaseFeedback>(8)
  private fun releaseFeedback(hit:Hit?){if(hit==null||!android.animation.ValueAnimator.areAnimatorsEnabled())return;releaseFeedback.removeAll{it.rect==hit.rect};if(releaseFeedback.size>=8)releaseFeedback.removeAt(0);releaseFeedback.add(ReleaseFeedback(hit.rect,SystemClock.uptimeMillis()));postInvalidateOnAnimation()}
@@ -480,6 +536,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private fun initialHit(x:Float,y:Float):Hit? {
   val first=nearest(x,y) ?: return null
   if(keyLayer!=0)return first
+  if(first.key.value.singleOrNull()?.isLetter()==true)return letterInGap(first,x,y)
   val r=first.rect
   val adjacent=when(first.key.value) {
    KeyboardModel.SHIFT -> if(y in r.top..r.bottom && x>=r.right+2*d)nearest(r.right+6*d,y) else null
@@ -522,6 +579,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   val target=settledHit(first,gap,x,y) ?: return
   primaryGap=null
   if(first.rect==target.rect)return
+  learnFromDown=false
   pressed=target;downKey=target.key.value
   startX=x;startY=y
   trace.clear();points.clear()
@@ -530,16 +588,30 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  }
  private data class ExtraTap(var hit:Hit?,val upper:Boolean,val contactTime:Long,var gap:Gap?)
  private val extraTaps=LinkedHashMap<Int,ExtraTap>()
- private data class PendingTap(val id:Int,var hit:Hit,val contactTime:Long,var gap:Gap?)
+ private data class PendingTap(val id:Int,var hit:Hit,val contactTime:Long,var gap:Gap?,
+                               val learn:Boolean,val x:Float,val y:Float)
  private var pendingTap:PendingTap?=null
  private fun settleContacts(e:MotionEvent) {
   fun target(id:Int,first:Hit,gap:Gap):Hit? {
    val i=e.findPointerIndex(id)
-   return if(i<0)null else settledHit(first,gap,e.getX(i),e.getY(i))
+   if(i<0)return null
+   for(h in 0 until e.historySize) {
+    val hit=settledHit(first,gap,e.getHistoricalX(i,h),e.getHistoricalY(i,h))
+    if(hit!=null)return hit
+   }
+   return settledHit(first,gap,e.getX(i),e.getY(i))
   }
   if(primaryGap!=null){
    val i=e.findPointerIndex(pointer)
-   if(i>=0)settlePrimary(e.getX(i),e.getY(i))
+   if(i>=0){
+    // A batched MOVE may already contain the first decisive landing and
+    // a later roll towards another key. Honour the first, as on separate MOVEs.
+    for(h in 0 until e.historySize){
+     settlePrimary(e.getHistoricalX(i,h),e.getHistoricalY(i,h))
+     if(primaryGap==null)break
+    }
+    settlePrimary(e.getX(i),e.getY(i))
+   }
   }
   pendingTap?.let{tap->tap.gap?.let{gap->
    target(tap.id,tap.hit,gap)?.let{tap.hit=it;tap.gap=null}
@@ -588,6 +660,8 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  }
  fun build(){if(width==0||height==0){resetVirtualFocus();hits.clear();hitDetector.update(emptyList());layoutState=null;return};val state=LayoutState(width,height,ime.lang,keyLayer,keyShift,ime.inputLayout,keyEnter(),customKey!=null);if(state==layoutState&&hits.isNotEmpty())return;
   val old=layoutState
+  if(old==null || old.language!=state.language || old.width!=width || old.height!=height ||
+     old.input!=state.input || old.custom!=state.custom)touchBias.reset()
   if(old!=null && (old.language!=state.language || old.layer!=state.layer || old.input!=state.input || old.custom!=state.custom))resetVirtualFocus()
   layoutState=state;hits.clear();val rows=if(customKey!=null||ime.inputLayout.kind==InputKind.TEXT)KeyboardModel.rows(ime.lang,keyLayer,keyShift,keyEnter())else ime.inputLayout.rows();val pitch=height/4f;val margin=3*d
   rows.forEachIndexed{row,keys->val pad=if(row==1&&keyLayer==0&&ime.lang=="en"&&(customKey!=null||ime.inputLayout.kind==InputKind.TEXT))width*0.05f else 0f;val total=keys.sumOf{it.weight.toDouble()}.toFloat();val unit=(width-2*pad)/total;var left=pad
@@ -702,7 +776,10 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
    if(temporaryLayer!=null){if(shortcutLayer)nearest(px,py)?.takeIf{it.key.value.length==1}?.let{emitHit(it)}}
    else if(swiping){addSample(px,py);ime.swipe(trace.toList(),points.map{GesturePoint(it.x,it.y)},gestureLayout())}
    else if(alternatives.isNotEmpty())emit(alternatives[altIndex])
-   else if(py in 0f..height.toFloat()&&px in 0f..width.toFloat())pressed?.let{emitHit(it,downKey==KeyboardModel.SHIFT&&it.key.value.length==1)}
+   else if(py in 0f..height.toFloat()&&px in 0f..width.toFloat())pressed?.let{
+    if(learnFromDown)learnTap(it,startX,startY)
+    emitHit(it,downKey==KeyboardModel.SHIFT&&it.key.value.length==1)
+   }
   }
   if(temporaryLayer!=null&&(shortcutLayer||discard)){switchLayer(temporaryLayer!!)}
   if(track){track=false;panel.trackpadActive=false;animateTrack(0f)}
@@ -721,16 +798,19 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   // The number switch is applied immediately on contact.
   val i=e.actionIndex
   if(nearest(e.getX(i),e.getY(i))?.key?.value==KeyboardModel.LAYER)return null
-  return PendingTap(pointer,first,touchStarted,primaryGap)
+  return PendingTap(pointer,first,touchStarted,primaryGap,learnFromDown,startX,startY)
  }
  private fun resolvePendingTap(rejected:Int=-1) {
   val tap=pendingTap ?: return
   pendingTap=null
   if(tap.id==rejected)return
   val oldShift=keyShift
+  if(tap.learn)learnTap(tap.hit,tap.x,tap.y)
   emitHit(tap.hit,contactTime=tap.contactTime)
   // A held second letter's alternatives must use the newly committed case.
-  if(keyShift!=oldShift && downKey?.singleOrNull()?.isLetter()==true)pressed=initialHit(startX,startY)
+  if(keyShift!=oldShift && downKey?.singleOrNull()?.isLetter()==true)pressed?.rect?.let{
+   pressed=nearest(it.centerX(),it.centerY())
+  }
   performClick()
  }
  private fun lift(e:MotionEvent) {
@@ -766,10 +846,12 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private fun startPress(e:MotionEvent,index:Int) {
   cancel()
   pointer=e.getPointerId(index);touchStarted=e.eventTime
+  beginContact()
   startX=e.getX(index);startY=e.getY(index)
   touchX=startX;touchY=startY;lastMoveX=touchX;lastMoveY=touchY
   pressed=initialHit(touchX,touchY);downKey=pressed?.key?.value
   primaryGap=gapAt(pressed,touchX,touchY)
+  learnFromDown=primaryGap==null && normalTyping() && downKey?.singleOrNull()?.isLetter()==true
   pressed?.let{h->
    ime.haptic()
    if(ime.prefs.getBoolean("sound",false))playSoundEffect(SoundEffectConstants.CLICK)
@@ -836,6 +918,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  fun cancel(){touchHandler.removeCallbacks(hold);touchHandler.removeCallbacks(repeatDelete);pendingTap=null;primaryGap=null;pressed=null;repeated=false;track=false;panel.trackpadActive=false;animateTrack(0f);anchor=null;alternatives=emptyList();trace.clear();points.clear();swiping=false;pointer=-1;extraTaps.clear();downKey=null;modifierUsed=false;shortcutLayer=false;temporaryLayer=null;invalidate()}
  override fun performClick():Boolean{super.performClick();return true}
  override fun onDetachedFromWindow(){
+  touchBias.reset()
   resetVirtualFocus()
   cancel()
   trackAnimation?.cancel()

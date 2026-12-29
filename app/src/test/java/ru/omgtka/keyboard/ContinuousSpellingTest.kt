@@ -79,6 +79,68 @@ class ContinuousSpellingTest {
         assertEquals(ranges.toList(),actual)
     }
 
+    private fun suggestion(label:String):View?{
+        val row=ime.panel.getChildAt(0) as android.widget.LinearLayout
+        return (0 until row.childCount).map(row::getChildAt).firstOrNull{it.contentDescription==label}
+    }
+
+    @Test fun completedTypoCanBeFixedOnceWithFormattingAndUndo(){
+        ime.prefs.edit().putBoolean("autocorrect",false).commit()
+        put("Вот ашибка")
+        val bold=StyleSpan(Typeface.BOLD)
+        text.setSpan(bold,4,10,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        key("space");settle()
+        unchanged("Вот ашибка ")
+        suggestion("ошибка")!!.performClick();settle()
+        unchanged("Вот ошибка ");marked()
+        assertEquals(4,text.getSpanStart(bold))
+        assertEquals(10,text.getSpanEnd(bold))
+        suggestion("Вернуть «ашибка»")!!.performClick();settle()
+        unchanged("Вот ашибка ")
+        marked(4 until 10)
+    }
+    @Test fun fixingBehindSpacePreservesFollowingTextAndLengthChange(){
+        put("Вот пожалуста  ещё",14);settle()
+        suggestion("пожалуйста")!!.performClick()
+        unchanged("Вот пожалуйста  ещё",15)
+    }
+    @Test fun staleCompletedSuggestionCannotInsertOrReplaceAfterNewInput(){
+        put("Вот ашибка ");settle()
+        val button=suggestion("ошибка")!!
+        key("д")
+        button.performClick();settle()
+        unchanged("Вот ашибка д")
+        assertNull(suggestion("ошибка"))
+    }
+    @Test fun noCompletedCorrectionAcrossParagraphOrWhenSuggestionsDisabled(){
+        put("Вот ашибка\n");settle()
+        assertNull(suggestion("ошибка"))
+        ime.prefs.edit().putBoolean("suggestions",false).commit()
+        put("Вот ашибка ");settle()
+        assertNull(suggestion("ошибка"))
+        marked(4 until 10)
+    }
+    @Test fun correctedPreviousWordJoinsPunctuationAndRespectsNextCapital(){
+        put("Вот ашибка ");settle()
+        suggestion("ошибка")!!.performClick()
+        key(".");key("space");key("д")
+        unchanged("Вот ошибка. Д")
+    }
+    @Test fun changingLabelDuringFingerPressCancelsThatTap(){
+        put("Вот ашибка ");settle()
+        val button=suggestion("ошибка")!!
+        button.layout(0,0,180,90)
+        val time=android.os.SystemClock.uptimeMillis()
+        fun event(action:Int,dt:Long){
+            val e=android.view.MotionEvent.obtain(time,time+dt,action,40f,40f,0)
+            try{button.dispatchTouchEvent(e)}finally{e.recycle()}
+        }
+        event(android.view.MotionEvent.ACTION_DOWN,0)
+        ime.panel.setCandidates(listOf("слово","другое","новое"),false,snapshot=ime.candidateContext())
+        event(android.view.MotionEvent.ACTION_UP,50)
+        settle()
+        unchanged("Вот ашибка ")
+    }
     @Test fun noGuessNeededForAnUnderline(){
         put(strange);settle()
         unchanged(strange);marked(strange.indices)

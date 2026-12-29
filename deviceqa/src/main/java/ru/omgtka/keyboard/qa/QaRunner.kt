@@ -147,6 +147,12 @@ class QaRunner:Instrumentation() {
    main{field.hasFocus() && host.hasWindowFocus() && manager.isActive(field) &&
     field.selectionStart==cursor && field.selectionEnd==cursor}
   }
+  // The initial show request may run before Android has connected this
+  // editor to the IME. Request visibility again only after that connection.
+  main{
+   check(host.hasWindowFocus() && field.hasFocus() && manager.isActive(field))
+   manager.showSoftInput(field,InputMethodManager.SHOW_IMPLICIT)
+  }
   await("Keyboard ready for test field"){
    when{
     next===host.number -> find("Далее")!=null && find("Регистр")==null

@@ -16,6 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSETS = "app/src/main/assets/"
 PACKAGE = "ru.omgtka.keyboard.rustore"
 WRAPPER = "498495120a03b9a6ab5d155f5de3c8f0d986a449153702fb80fc80e134484f17"
+# Pin both copies while main has a larger chat vocabulary than the 0.16 APK.
+# The release is immutable. No other changes to packaged resources are allowed.
+CHAT_DICTIONARY = ("0.16", "assets/supplement-ru.txt",
+                   "b05e02c8d9573432085d228d3db510f7d9e2d48ebc44dd0fc2eeb8245112e2cd",
+                   "47bbc49013fdf65080daed91d3d9876d611842995122c52bf8073e5641508c9b")
 ALLOWED = re.compile(
     r"(?:\.gitattributes|\.gitignore|README\.md|NOTICE\.md|gradlew(?:\.bat)?|"
     r"gradle\.properties|settings\.gradle\.kts|(?:app/|deviceqa/)?build\.gradle\.kts|"
@@ -117,7 +122,12 @@ def verify_apk(data, files, version, current):
                 check(allowed(key), "Unexpected asset: " + name)
                 contained.add(key)
                 if current:
-                    check(files[key] == apk.read(name), "Changed release asset: " + name)
+                    original = apk.read(name)
+                    if (version, name) == CHAT_DICTIONARY[:2]:
+                        check((digest(original), digest(files[key])) == CHAT_DICTIONARY[2:]
+                              and files[key].startswith(original), "Unexpected chat dictionary")
+                    else:
+                        check(files[key] == original, "Changed release asset: " + name)
             if re.fullmatch(r"classes\d*\.dex", name):
                 dex = apk.read(name)
                 check(PACKAGE.encode() in dex or name != "classes.dex", "Wrong APK package")
