@@ -54,6 +54,22 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   scroll.addView(row,ViewGroup.LayoutParams(-2,-1));candidateRow.addView(scroll,LayoutParams(-1,-1))
  }
  private var emojiView:LinearLayout?=null
+ private var searchKeys:KeysView?=null
+ private val previewBounds=Rect()
+ override fun dispatchDraw(canvas:Canvas){
+  super.dispatchDraw(canvas)
+  val grid=if(emojiView!=null)searchKeys?:return else keys
+  val host=grid.parent as? ViewGroup?:return
+  if(host.parent!==this || grid.visibility!=VISIBLE || host.visibility!=VISIBLE ||
+     grid.pressed==null || grid.width==0 || grid.height==0)return
+  // Use the area above the keys without moving the editor, keyboard or touch targets.
+  previewBounds.set(0,0,grid.width,grid.height)
+  offsetDescendantRectToMyCoords(grid,previewBounds)
+  val save=canvas.save()
+  canvas.translate(previewBounds.left.toFloat(),previewBounds.top.toFloat())
+  grid.drawKeyPreview(canvas,previewBounds.top.toFloat())
+  canvas.restoreToCount(save)
+ }
  private val emojiTypeface by lazy { Typeface.createFromAsset(context.assets,"fonts/NotoColorEmoji.ttf") }
  var trackpadActive=false
  private var dismissEligible=false;private var dismissing=false;private var dismissX=0f;private var dismissY=0f
@@ -161,7 +177,7 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   val bottom=if(ime.dark())Color.argb(alpha,31,32,38)else Color.argb(alpha,222,225,232)
   background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,intArrayOf(top,bottom)).apply{cornerRadii=floatArrayOf(dp(18f),dp(18f),dp(18f),dp(18f),0f,0f,0f,0f)}
  }
- fun rebuild(){emojiView=null;candidateLayoutRevision++;candidateButtons.clear();candidateValues=emptyList();removeAllViews();updateMaterial()
+ fun rebuild(){emojiView=null;searchKeys=null;candidateLayoutRevision++;candidateButtons.clear();candidateValues=emptyList();removeAllViews();updateMaterial()
   candidateRow=LinearLayout(context).apply{orientation=HORIZONTAL;gravity=Gravity.CENTER_VERTICAL};addView(candidateRow,LayoutParams(-1,dp(42f).toInt()))
   content=LinearLayout(context).apply{orientation=HORIZONTAL;gravity=Gravity.CENTER};addView(content,LayoutParams(-1,-2))
   val hand=ime.prefs.getString("hand","center")
@@ -324,6 +340,7 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   var group=if(ime.privateField || ime.prefs.getString("recent","").isNullOrBlank())"Smileys & Emotion"else "recent"
   var search=false
   val searchKeyboard=KeysView(this)
+  searchKeys=searchKeyboard
   val searchLabel=button("Поиск эмодзи"){}.apply{
    textSize=16f
    gravity=Gravity.CENTER_VERTICAL
@@ -492,7 +509,10 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private fun keyEnter()=if(customKey==null)ime.enterLabel()else "Готово"
  private fun switchLayer(value:Int){keyLayer=value;if(customKey==null)ime.refresh()else invalidateKeys()}
  data class Hit(val key:KeyboardModel.Key,val rect:RectF)
- val hits=ArrayList<Hit>();var pressed:Hit?=null;var startX=0f;var startY=0f;var touchX=0f;var touchY=0f;var pointer=-1
+ val hits=ArrayList<Hit>()
+ var pressed:Hit?=null
+  set(value){if(value!=field){field=value;panel.invalidate()}}
+ var startX=0f;var startY=0f;var touchX=0f;var touchY=0f;var pointer=-1
  private data class LayoutState(val width:Int,val height:Int,val language:String,val layer:Int,val shift:Int,val input:InputLayout,val enter:String,val custom:Boolean)
  private var layoutState:LayoutState?=null
  private val hitDetector=KeyHitDetector<Hit>()
@@ -631,7 +651,15 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private val strokePath=Path()
  private val keyShadow=Paint(Paint.ANTI_ALIAS_FLAG)
  private val popupOutline=Paint(Paint.ANTI_ALIAS_FLAG).apply{style=Paint.Style.STROKE;strokeWidth=.7f*d}
- var track=false;var anchor:Int?=null;var alternatives=emptyList<String>();var altIndex=0;var repeated=false;var swiping=false;val trace=ArrayList<Char>();val points=ArrayList<PointF>();var lastMoveX=0f;var lastMoveY=0f
+ var track=false;var anchor:Int?=null
+ var alternatives=emptyList<String>()
+  set(value){if(value!=field){field=value;panel.invalidate()}}
+ var altIndex=0
+  set(value){if(value!=field){field=value;panel.invalidate()}}
+ var repeated=false
+ var swiping=false
+  set(value){if(value!=field){field=value;panel.invalidate()}}
+ val trace=ArrayList<Char>();val points=ArrayList<PointF>();var lastMoveX=0f;var lastMoveY=0f
  private val hold=Runnable{resolvePendingTap();primaryGap=null;val h=pressed?:return@Runnable
   if(h.key.value==KeyboardModel.SPACE&&customKey==null){track=true;animateTrack(1f);panel.trackpadActive=true;lastMoveX=touchX;lastMoveY=touchY;ime.currentInputConnection?.finishComposingText();ime.haptic();invalidate()}
   else if(h.key.value==KeyboardModel.DELETE){repeated=true;emit(KeyboardModel.DELETE);touchHandler.postDelayed(repeatDelete,55)}
@@ -712,14 +740,40 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   if(releaseFeedback.isNotEmpty())postInvalidateOnAnimation()
   if(fadeLayer>=0)c.restoreToCount(fadeLayer)
   if(swiping&&points.size>1){paint.color=panel.accent;paint.alpha=110;paint.strokeWidth=4*d;paint.strokeCap=Paint.Cap.ROUND;paint.style=Paint.Style.STROKE;strokePath.rewind();strokePath.moveTo(points[0].x,points[0].y);for(i in 1 until points.size){val a=points[i-1];val b=points[i];strokePath.quadTo(a.x,a.y,(a.x+b.x)/2,(a.y+b.y)/2)};strokePath.lineTo(points.last().x,points.last().y);c.drawPath(strokePath,paint);paint.alpha=255;paint.style=Paint.Style.FILL}
-  val h=if(track)null else pressed
-  if(alternatives.isNotEmpty()&&h!=null){val cell=34*d;val w=cell*alternatives.size;val left=(h.rect.centerX()-cell/2).coerceIn(0f,max(0f,width-w));val top=max(0f,h.rect.top-52*d);val r=scratch.apply{set(left,top,min(width.toFloat(),left+w),top+48*d)};paint.color=panel.keyColor;c.drawRoundRect(r,10*d,10*d,paint)
-   for((i,s)in alternatives.withIndex()){if(i==altIndex){paint.color=panel.accent;c.drawRoundRect(left+i*cell,top,left+(i+1)*cell,top+48*d,6*d,6*d,paint)};paint.color=if(i==altIndex)if(ime.dark())Color.BLACK else Color.WHITE else panel.ink;paint.textSize=22*d;paint.textAlign=Paint.Align.CENTER;c.drawText(s,left+(i+.5f)*cell,top+31*d,paint)}
-  }else if(h!=null&&h.key.value.length==1&&!swiping&&!ime.privateField&&ime.prefs.getBoolean("popup",true)){
+ }
+ private fun alternativeCell()=min(34*d,width.toFloat()/alternatives.size.coerceAtLeast(1))
+ internal fun drawKeyPreview(c:Canvas,above:Float){
+  val h=pressed?:return
+  if(track || swiping)return
+  val dark=ime.dark()
+  val ink=panel.ink
+  val surface=panel.keyColor
+  val topLimit=2*d-above
+  paint.style=Paint.Style.FILL
+  paint.textAlign=Paint.Align.CENTER
+  if(alternatives.isNotEmpty()){
+   val cell=alternativeCell()
+   val w=cell*alternatives.size
+   val left=(h.rect.centerX()-cell/2).coerceIn(0f,max(0f,width-w))
+   val top=max(topLimit,h.rect.top-52*d)
+   val bottom=min(h.rect.top-2*d,top+48*d)
+   paint.color=surface
+   c.drawRoundRect(left,top,left+w,bottom,10*d,10*d,paint)
+   paint.textSize=min(22*d,cell*.88f)
+   val baseline=(top+bottom-paint.ascent()-paint.descent())/2
+   for((i,s)in alternatives.withIndex()){
+    if(i==altIndex){
+     paint.color=panel.accent
+     c.drawRoundRect(left+i*cell,top,left+(i+1)*cell,bottom,6*d,6*d,paint)
+    }
+    paint.color=if(i==altIndex)if(dark)Color.BLACK else Color.WHITE else ink
+    c.drawText(s,left+(i+.5f)*cell,baseline,paint)
+   }
+  }else if(h.key.value.length==1&&!ime.privateField&&ime.prefs.getBoolean("popup",true)){
    val r=h.rect
    val center=r.centerX().coerceIn(26*d,max(26*d,width-26*d))
-   val top=max(0f,r.top-46*d)
-   val bubble=scratch.apply{set(center-24*d,top,center+24*d,top+49*d)}
+   val top=max(topLimit,r.top-46*d)
+   val bubble=scratch.apply{set(center-24*d,top,center+24*d,min(top+49*d,r.top+3*d))}
    c.drawRoundRect(bubble.left,bubble.top+1.6f*d,bubble.right,bubble.bottom+1.6f*d,12*d,12*d,keyShadow)
    paint.color=if(dark)0xFF64656C.toInt()else surface
    c.drawRoundRect(bubble,12*d,12*d,paint)
@@ -892,7 +946,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
     val i=e.findPointerIndex(pointer);if(i<0){invalidate();return true};touchX=e.getX(i);touchY=e.getY(i)
     if(track){val dx=((touchX-lastMoveX)/(11*d)).toInt();val dy=if(anchor==null)((touchY-lastMoveY)/(36*d)).toInt()else 0;if(dx!=0||dy!=0){ime.moveCursor(dx.coerceIn(-12,12),dy,anchor);lastMoveX+=dx*11*d;if(dy!=0)lastMoveY=touchY};return true}
     if(modifierUsed){invalidate();return true}
-    if(alternatives.isNotEmpty()){val cell=34*d;val left=(pressed!!.rect.centerX()-cell/2).coerceIn(0f,max(0f,width-cell*alternatives.size));altIndex=((touchX-left)/cell).toInt().coerceIn(0,alternatives.lastIndex);invalidate();return true}
+    if(alternatives.isNotEmpty()){val cell=alternativeCell();val left=(pressed!!.rect.centerX()-cell/2).coerceIn(0f,max(0f,width-cell*alternatives.size));altIndex=((touchX-left)/cell).toInt().coerceIn(0,alternatives.lastIndex);invalidate();return true}
     if(hypot(touchX-startX,touchY-startY)>14*d){
      touchHandler.removeCallbacks(hold)
      when{
