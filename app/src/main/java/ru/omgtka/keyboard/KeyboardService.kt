@@ -215,7 +215,11 @@ open class KeyboardService:InputMethodService() {
   c.previousChoices?.let{fieldChoices=it}
   c.automaticLanguage?.let{fieldChoices=fieldChoices.decline(it,c.original.toString(),c.replacement)}
  }
- private data class Rejected(val word:String,val end:Int)
+ // Bind an undo to the restored word and its neighbours. A delayed cursor
+ // callback can still point past the removed space on older connections.
+ private data class Rejected(val end:Int,val left:String,val right:String)
+ private fun Correction.rejection(end:Int,right:String=suffix)=
+  Rejected(end,left+original,right.take(24))
  private var rejected:Rejected?=null
  private var layoutTail:String?=null
  private fun forgetCorrections(keepRecent:Boolean=false){
@@ -289,7 +293,9 @@ open class KeyboardService:InputMethodService() {
   reverted(c)
   forgetCorrections()
   doubleSpaceTime=-1000L
-  rejected=Rejected(c.original.toString(),restored)
+  // More text may have been typed since the replacement. Preserve the
+  // neighbours at the moment of undo, including the original separator.
+  rejected=c.rejection(restored,s.after.drop(until-at))
   return true
  }
  override fun onCreate(){super.onCreate();current=this;
@@ -425,7 +431,9 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   }
   if(newSelStart==newSelEnd){
    correction?.let{if(oldSelEnd==it.end && newSelEnd!=it.end)correction=null}
-   rejected?.let{if(oldSelEnd==it.end && newSelEnd!=it.end)rejected=null}
+   rejected?.let{
+    if(oldSelEnd==it.end && newSelEnd!=it.end && !rejectedAt(candidateContext()))rejected=null
+   }
   }
   if(!spellingEdit&&::panel.isInitialized&&!panel.trackpadActive)refreshCandidates()
  }
@@ -623,7 +631,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   lastSpace=null;typedGap=null
   candidateGap=if(keepBoundary && c.boundary==" ")CandidateGap(c.end-c.replacement.length+c.original.length,
     (snapshot.before.dropLast(c.replacement.length+1)+c.original+" ").takeLast(48),snapshot.after.take(24))else null
-  rejected=if(keepBoundary || c.existingSpace)null else Rejected(c.original.toString(),c.end-c.replacement.length-c.boundary.length+c.original.length)
+  rejected=if(keepBoundary || c.existingSpace)null else c.rejection(c.end-c.replacement.length-c.boundary.length+c.original.length)
   doubleSpaceTime=-1000L
   return true
  }
@@ -855,13 +863,21 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   }
   return dict?.advice(word,language,before,options.level,options.layout)?:CommonCorrections.lookup(assets,word,language,before,options.level)
  }
- private fun rejectedAt(before:String,at:Int?)=rejected?.let { it.end==at && before.endsWith(it.word) }==true
+ private fun rejectedAt(snapshot:CandidateContext):Boolean {
+  val previous=rejected?:return false
+  if(!snapshot.contextKnown || !snapshot.selected.isNullOrEmpty() ||
+     !snapshot.before.endsWith(previous.left) || snapshot.after.take(24)!=previous.right)return false
+  if(snapshot.end()==previous.end)return true
+  // The actual text after a successful undo is fresher than a cached offset.
+  // Never infer an absolute position from a full (possibly clipped) window.
+  return snapshot.cursor==null && snapshot.before.length<512 && snapshot.before.length==previous.end
+ }
  private fun CandidateContext.editingEarlierWord()=movedCursor!=null && movedCursor==end() && after.isNotEmpty()
 
  private fun writingEdit(snapshot:CandidateContext,options:TypingSettings,manual:Map<String,String>,
                          language:String=snapshot.language):WritingRules.Edit? {
   if(!acceptsSpaceCorrection || !snapshot.canComplete() || snapshot.editingEarlierWord() ||
-     rejectedAt(snapshot.before,snapshot.end()))return null
+     rejectedAt(snapshot))return null
   return WritingRules.edit(snapshot.before,language,options.personal,manual.keys)
    ?.takeIf{snapshot.knowsStart(it.original.length)}
  }
@@ -871,7 +887,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val s=if(acceptsSpaceCorrection || acceptsCorrections && candidateGap!=null)snapshot?:candidateContext() else null
   val end=s?.end()
   val word=s?.let{TextUnits.wordBefore(it.before)}.orEmpty()
-  val skip=s!=null && (rejectedAt(s.before,end) || s.editingEarlierWord())
+  val skip=s!=null && (rejectedAt(s) || s.editingEarlierWord())
   movedCursor=null
   val joined=typedGap?.takeIf{boundary.length==1 && boundary[0] in ".,!?;:…" && s!=null && s.contextKnown && smartSpacing() && it.matches(s)}
   val gap=candidateGap
@@ -1238,7 +1254,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
    return
   }
   val canRewrite=acceptsSpaceCorrection && (prose || options.enabled) && suffix.isEmpty() && snapshot.canComplete() && !snapshot.editingEarlierWord() &&
-      !rejectedAt(context,snapshot.end())
+      !rejectedAt(snapshot)
   if(dict==null){
    val quick=t9Advice(null,word,language,preceding,options,tail)
    val choice=if(canRewrite)manual[word]?.takeIf{it.isNotBlank()}?:quick.automatic?.takeIf{options.enabled}else null

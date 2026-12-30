@@ -717,7 +717,24 @@ class DeviceTestRunner:Instrumentation(){
     expect("живу в Нижнем Новгороде ","multiword city")
     tap("delete");expect("живу в нижнем новгороде","full city undo")
     focus(value="я в санкт-петербурге",language="ru");tap("space");expect("я в Санкт-Петербурге ","hyphenated city")
-    focus(value="hi ",language="en");typeBurst("john in new york ");expect("hi John in New York ","English")
+    // Confirm the starting state independently from the casing of subsequent
+    // words. Record flags only. Never copy text out of an editor for diagnosis.
+    val seed="hi "
+    focus(value=seed,language="en")
+    check(main{val field=editor()
+     field.text.toString()==seed && field.selectionStart==seed.length && field.selectionEnd==seed.length
+    }){"English starter was not ready before the first key"}
+    typeBurst("john in new york ")
+    try{expect("hi John in New York ","English")}
+    catch(problem:IllegalStateException){
+     val flags=main{
+      val field=editor()
+      val value=field.text.toString()
+      "prefix=${value.startsWith(seed)} trailing=${value.endsWith(seed)} " +
+       "onlyInitialCase=${value=="Hi John in New York "} cursorAtEnd=${field.selectionEnd==value.length}"
+     }
+     throw IllegalStateException("${problem.message}, $flags",problem)
+    }
    }
    case("D63 Fast joined and spaced hyphens, safe homonyms and one-tap opt-in"){
     focus(language="ru");typeBurst("както ктонибудь коечто порусски ")

@@ -38,6 +38,113 @@ class TypingPipelineRegressionTest {
         ime.onStartInput(ime.editor, false)
     }
 
+    private fun lateEditor(raw: String, lang: String = "ru") {
+        ime.prefs.edit().putString("language", lang).putBoolean("autocorrect", true)
+            .putBoolean("caps", false).putBoolean("spellcheck", true).commit()
+        use(object : BaseInputConnection(View(ime), true) {
+            override fun getSurroundingText(beforeLength: Int, afterLength: Int, flags: Int): SurroundingText? = null
+        }, raw)
+    }
+
+    private fun undoAheadOfCallback(raw: String, corrected: String, lang: String = "ru") {
+        lateEditor(raw, lang)
+        ime.key("space")
+        assertEquals("$corrected ", typing.text.toString())
+        val at = typing.text.length
+        ime.onUpdateSelection(raw.length, raw.length, at, at, -1, -1)
+        ime.key("delete")
+        assertEquals(raw, typing.text.toString())
+        assertEquals(raw.length, Selection.getSelectionEnd(typing.text))
+        assertEquals(at, ime.selectedEnd)
+    }
+
+    @Test fun rapidSpaceAfterUndoKeepsTheOriginalNameInAnOffsetlessEditor() {
+        undoAheadOfCallback("привет иван", "привет Иван")
+        ime.key("space")
+        assertEquals("привет иван ", typing.text.toString())
+        for (c in "из москвы ") ime.key(if (c == ' ') "space" else c.toString())
+        assertEquals("привет иван из Москвы ", typing.text.toString())
+    }
+
+    @Test fun punctuationAfterUndoKeepsTheOriginalWordWithoutWaitingForSelection() {
+        undoAheadOfCallback("вот пожалуста", "вот пожалуйста")
+        ime.key("!")
+        assertEquals("вот пожалуста!", typing.text.toString())
+    }
+
+    @Test fun delayedSelectionForTheRemovedSpaceCannotReinstateTheCorrection() {
+        for ((raw, corrected) in listOf("вот ашибка" to "вот ошибка", "пишу както" to "пишу как-то")) {
+            lateEditor(raw)
+            ime.key("space")
+            val priorEnd = typing.text.length
+            assertEquals("$corrected ", typing.text.toString())
+            ime.key("delete")
+            assertEquals(raw, typing.text.toString())
+            ime.onUpdateSelection(raw.length, raw.length, priorEnd, priorEnd, -1, -1)
+            ime.key("space")
+            assertEquals("$raw ", typing.text.toString())
+        }
+    }
+
+    @Test fun rejectedSpellingDoesNotFollowTheSameWordIntoAChangedDraft() {
+        undoAheadOfCallback("вот ашибка", "вот ошибка")
+        typing.set("тут ашибка")
+        ime.key("space")
+        assertEquals("тут ошибка ", typing.text.toString())
+    }
+
+    @Test fun aChangedSuffixInvalidatesThePreviousRejection() {
+        undoAheadOfCallback("вот ашибка", "вот ошибка")
+        typing.set("вот ашибка дальше", "вот ашибка".length)
+        ime.key("!")
+        assertEquals("вот ошибка! дальше", typing.text.toString())
+    }
+
+    @Test fun restartingTheFieldReleasesTheRejectionOfTheSameName() {
+        undoAheadOfCallback("вот ашибка", "вот ошибка")
+        ime.onStartInput(ime.editor, true)
+        ime.key("space")
+        assertEquals("вот ошибка ", typing.text.toString())
+    }
+
+    @Test fun nameAndCityKeepTheExistingGreetingAcrossLanguageChanges() {
+        lateEditor("я в санкт-петербурге")
+        ime.key("space")
+        assertEquals("я в Санкт-Петербурге ", typing.text.toString())
+        for (stale in listOf(false, true)) {
+            lateEditor("hi ", "en")
+            for ((i, c) in "john in new york ".withIndex()) {
+                ime.key(if (c == ' ') "space" else c.toString())
+                val pos = Selection.getSelectionEnd(typing.text)
+                ime.onUpdateSelection(ime.selectedEnd, ime.selectedEnd, pos, pos, -1, -1)
+                if (stale && i == 2) ime.onUpdateSelection(4, 4, 3, 3, -1, -1)
+                assertTrue(typing.text.startsWith("hi "))
+                assertEquals(typing.text.length, pos)
+            }
+            assertEquals("hi John in New York ", typing.text.toString())
+        }
+    }
+
+    @Test fun undoUnderTheCursorKeepsTheRestOfTheDraftAndTheSpellingOnPunctuation() {
+        lateEditor("привет иван")
+        ime.key("space")
+        assertEquals("привет Иван ", typing.text.toString())
+        for (c in "дальше") ime.key(c.toString())
+        val at = "привет Ив".length
+        val old = Selection.getSelectionEnd(typing.text)
+        Selection.setSelection(typing.text, at)
+        ime.onUpdateSelection(old, old, at, at, -1, -1)
+        ime.refreshCandidates()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(70))
+        ime.restoreOriginal()
+        assertEquals("привет иван дальше", typing.text.toString())
+        val end = "привет иван".length
+        assertEquals(end, Selection.getSelectionEnd(typing.text))
+        ime.onUpdateSelection(at, at, end, end, -1, -1)
+        ime.key("!")
+        assertEquals("привет иван! дальше", typing.text.toString())
+    }
+
     @Test fun unsupportedDeleteMustNotSwallowPunctuation() {
         use(object : BaseInputConnection(View(ime), true) {
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) = false
