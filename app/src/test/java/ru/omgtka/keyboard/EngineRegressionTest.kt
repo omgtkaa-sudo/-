@@ -47,6 +47,33 @@ class EngineRegressionTest {
   val path=route("hello",resized,0f)
   assertEquals(SpatialGestureDecoder().decode(path,resized,words),cached.decode(path,resized,words))
  }
+ @Test fun pairedEndpointIndexPreservesScoresTiesAndOverlappingNeighbors(){
+  val random=java.util.Random(2406)
+  val decoder=SpatialGestureDecoder()
+  val original=ReferenceSpatialGestureDecoder()
+  for(language in listOf("en","ru")){
+   val base=layout(language)
+   val keys=base.centers.keys.toList()
+   val words=List(850){
+    val raw=buildString{
+     append(keys[random.nextInt(3)])
+     repeat(2+random.nextInt(4)){append(keys[random.nextInt(keys.size)])}
+     append(keys[5+random.nextInt(3)])
+    }
+    Lexicon.Word(raw,(it%6+1).toLong())
+   }+listOf(Lexicon.Word("",1),Lexicon.Word("!",1),Lexicon.Word("x".repeat(25),1))
+   for(i in 0 until 18){
+    val g=if(i%2==0)base else layout(language,.75f)
+    val trace=route(words[i].text,g,(i%7)*.09f)
+    assertEquals(original.decode(trace,g,words),decoder.decode(trace,g,words))
+   }
+   val path=route(words.first().text,base,0f)
+   assertTrue(decoder.decode(path,base.copy(unit=Float.NaN),words).isEmpty())
+   assertTrue(decoder.decode(path,base.copy(centers=emptyMap()),words).isEmpty())
+   val ties=List(100){Lexicon.Word(words.first().text,1)}
+   assertEquals(original.decode(path,base,ties),decoder.decode(path,base,ties))
+  }
+ }
  @Test fun indexedGesturesMatchPreviousCandidatesAndMeasureDesktopTime(){
   val context=RuntimeEnvironment.getApplication();val updated=SpatialGestureDecoder();val reference=ReferenceSpatialGestureDecoder();val rows=JSONArray();var comparisons=0
   for((language,examples)in listOf("en" to listOf("hello","keyboard","world","test","please","tomorrow","people","thanks"),"ru" to listOf("привет","клавиатура","спасибо","сегодня","завтра","пожалуйста","хорошо","работа"))){

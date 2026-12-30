@@ -14,24 +14,40 @@ class ContextLanguageModel(context:Context){
    columns[0] to Entry(columns[1].toInt(),columns[2].split(',').map{val split=it.lastIndexOf(':');it.substring(0,split) to it.substring(split+1).toInt()})
   }}
  }}
- fun ranked(before:String,lang:String):List<Prediction>{
-  val words=contextWords(before);val model=models[lang].orEmpty();val scores=HashMap<String,Double>()
+ fun ranked(before:String,lang:String):List<Prediction> = ranked(recentWords(before,2),lang)
+ internal fun ranked(words:List<String>,lang:String):List<Prediction>{
+  val model=models[lang].orEmpty();val scores=HashMap<String,Double>()
   fun add(key:String,strength:Double){val entry=model[key]?:return;for((word,count)in entry.words)scores[word]=(scores[word]?:0.0)+strength*count/entry.total}
   if(words.isEmpty())add("<s>",.28)else{
    add(words.last(),.28)
-   if(words.size>1)add(words.takeLast(2).joinToString(" "),.72)
+   val pair=if(words.size>1)words[0]+" "+words[1] else null
+   if(pair!=null)add(pair,.72)
    // Gentle authored prior preserves useful greetings without overriding strong two-word context.
-   val prior=if(words.size>1&&model.containsKey(words.takeLast(2).joinToString(" "))).006 else .025
+   val prior=if(pair!=null&&model.containsKey(pair)).006 else .025
    NextWords.predict(words.last(),lang).forEachIndexed{i,word->val normalized=normalize(word);scores[normalized]=(scores[normalized]?:0.0)+prior/(i+1)}
   }
   return scores.map{Prediction(it.key,it.value)}.sortedWith(compareByDescending<Prediction>{it.score}.thenBy{it.word})
  }
  fun predict(before:String,lang:String):List<String> = ranked(before,lang).take(3).map{render(it.word,before,lang)}
  companion object{
-  private val boundary=Regex("[.!?;\\n]")
-  private val token=Regex("[\\p{L}]+(?:['’][\\p{L}]+)*")
   fun normalize(word:String)=word.lowercase(Locale.ROOT).replace('’','\'')
-  fun contextWords(before:String):List<String>{val text=before.takeLast(512);val last=boundary.findAll(text).lastOrNull()?.range?.last?:-1;return token.findAll(text.substring(last+1)).map{normalize(it.value)}.toList()}
+  // The prediction model uses at most two words. Do not copy or tokenize a
+  // whole 512-character window for each new letter when the suffix suffices.
+  internal fun recentWords(before:String,count:Int):List<String>{
+   val words=ArrayList<String>(2)
+   val limit=maxOf(0,before.length-512)
+   var end=before.length
+   while(end>limit && words.size<count){
+    if(before[end-1] in ".!?;\n")break
+    val start=TextUnits.wordStart(before,end,limit)
+    if(start==end){end-=Character.charCount(Character.codePointBefore(before,end));continue}
+    words.add(normalize(before.substring(start,end)))
+    end=start
+   }
+   words.reverse()
+   return words
+  }
+  fun contextWords(before:String):List<String> = recentWords(before,Int.MAX_VALUE)
   fun render(word:String,before:String,lang:String):String = if(lang=="en"&&word=="i")"I"else if(TextUnits.sentenceStart(before))word.replaceFirstChar{it.titlecase()}else word
  }
 }

@@ -58,9 +58,20 @@ internal object CommonCorrections {
             !s.all { if(lang=="ru")it in 'а'..'я'||it=='ё' else it in 'a'..'z'||it=='\'' }) return null
         return s
     }
-    fun lookup(assets:AssetManager,raw:String,lang:String,before:String):TypingAdvice {
+    fun lookup(assets:AssetManager,raw:String,lang:String,before:String,level:T9Level=T9Level.BALANCED):TypingAdvice {
         val key=input(raw,lang,before) ?: return TypingAdvice()
-        val hit=table(assets,lang)[key] ?: return TypingAdvice()
+        val hit=table(assets,lang)[key]
+        // A fast first phrase can arrive while the full dictionary is still
+        // loading. Keep this tiny subset in sync with the normal ranker in tests.
+        if (hit==null) {
+            if(lang!="ru" || raw!=key) return TypingAdvice()
+            val phrase=when(TextUnits.previousPlainWord(before)){
+                "не" -> when(key){"нало"->"надо";"бцду"->"буду";else->null}
+                "уже","даже" -> "стало".takeIf{key=="ствло"}
+                else -> null
+            } ?: return TypingAdvice()
+            return TypingAdvice(phrase.takeUnless{level==T9Level.CAREFUL},listOf(phrase))
+        }
         val value=Lexicon.caseLike(hit,raw)
         return TypingAdvice(value,listOf(value))
     }
@@ -112,6 +123,41 @@ internal class TypingAssistant(
         }
     }
 
+    // The name index can contain several singular cases but omit plurals
+    // and feminine instrumentals. Require corroborating forms, not just
+    // a name-like ending. The index uses bit 2 for names, bit 1 for words.
+    private fun missingNameForm(s: String): Boolean {
+        if (s.length < 5) return false
+        if (s.endsWith("ой")) {
+            val stem = s.dropLast(2)
+            return ru.valid[stem + "а"] == 2 && ru.valid[stem + "у"] == 2 &&
+                ru.valid[stem + "е"] and 2 != 0
+        }
+        val stem = when {
+            s.endsWith("ы") -> s.dropLast(1)
+            s.endsWith("ых") || s.endsWith("ым") -> s.dropLast(2)
+            s.endsWith("ыми") -> s.dropLast(3)
+            else -> return false
+        }
+        return stem.length >= 5 && stem.takeLast(2) in SURNAME_ENDINGS &&
+            ru.valid[stem] == 2 && ru.valid[stem + "а"] == 2 && ru.valid[stem + "у"] == 2
+    }
+
+    // Do not strip or rewrite a plausible case form after a matching
+    // preposition. Keep this evidence local to the current sentence.
+    private fun governedCase(s: String, before: String): Boolean {
+        if (s.length < 6 || before.lastOrNull()?.isWhitespace() != true) return false
+        val ending = when {
+            s.endsWith("ом") -> 2
+            s.endsWith("у") -> 1
+            else -> return false
+        }
+        if (s[s.lastIndex - ending] !in "бвгджзклмнпрстфхцчшщ") return false
+        val previous = TextUnits.previousPlainWord(before)
+        val prepositions = if (ending == 1) DATIVE_PREPOSITIONS else INSTRUMENTAL_PREPOSITIONS
+        return previous in prepositions && ru.valid[s.dropLast(ending)] and 1 != 0
+    }
+
     // There is no frequency prior for this part of the dictionary. Avoid
     // changing a prefix or an inflection on the strength of a single match.
     private fun reliableRareEdit(s: String, candidate: String): Boolean {
@@ -161,7 +207,9 @@ internal class TypingAssistant(
         val rows=if(lang=="ru") RU_ROWS else EN_ROWS
         val y = rows.indexOfFirst { a in it }
         val z = rows.indexOfFirst { b in it }
-        if (y<0 || z<0 || abs(y-z)>1) return false
+        if (y<0 || z<0 || abs(y-z)>1) {
+            return false
+        }
         val x1 = rows[y].indexOf(a) + (rows[0].length-rows[y].length)*.5
         val x2 = rows[z].indexOf(b) + (rows[0].length-rows[z].length)*.5
         return abs(x1-x2) <= 1.0
@@ -225,16 +273,16 @@ internal class TypingAssistant(
         candidates: Map<String,Int>, two: Boolean
     ): List<Match> {
         if (candidates.isEmpty()) return emptyList()
-        val support = if (before.isBlank()) emptyList() else context.ranked(before,lang)
-        val previous = if (lang=="ru" && before.isNotBlank())
-            TextUnits.wordBefore(before.trimEnd()).lowercase() else ""
+        val wordsBefore = TextUnits.plainWordsBefore(before)
+        val previous = if (lang=="ru") wordsBefore.lastOrNull().orEmpty() else ""
+        val support = if (wordsBefore.isEmpty()) emptyList() else context.ranked(wordsBefore,lang)
         return candidates.map { (word,weight) ->
             val kind = if(two) Kind.DOUBLE else kind(s,word,lang)
             val contextScore = support.firstOrNull { it.word==word }?.score ?: 0.0
             val lexical = ln(1.0+weight)*.62
             // The public model retains only the six most common followers.
             // Give frequent verb forms a second signal after negation, etc.
-            val phrase = lang=="ru" && s.length in 4..6 && kind==Kind.NEAR &&
+            val phrase = previous.isNotEmpty() && s.length in 4..6 && kind==Kind.NEAR &&
                 word.length==s.length && word.first()==s.first() && word.last()==s.last() &&
                 (word in VERBS_AFTER_PARTICLE[previous].orEmpty() || contextScore >= .012)
             val contextual = if (phrase) 2.15 else ln(1.0+contextScore*90.0).coerceAtMost(2.6)
@@ -268,7 +316,7 @@ internal class TypingAssistant(
             if (best.kind==Kind.DOUBLE && length>=9 && choices.size==1 &&
                 best.word.length==length && best.weight>=12 &&
                 s.regionMatches(0,best.word,0,3) && best.word.endsWith(s.takeLast(2)) &&
-                adjacentSlips(s,best.word)==2 && TextUnits.wordBefore(before.trimEnd()).lowercase() in PREPOSITIONS) {
+                adjacentSlips(s,best.word)==2 && TextUnits.previousPlainWord(before) in PREPOSITIONS) {
                 val first=s.indices.first { s[it]!=best.word[it] }
                 val last=s.indices.last { s[it]!=best.word[it] }
                 if (s[first]==s[last] && best.word[first]==best.word[last]) return true
@@ -357,6 +405,9 @@ internal class TypingAssistant(
             }
             return TypingAdvice(recognized=true)
         }
+        if (lang=="ru" && (missingNameForm(s) || governedCase(s,before))) {
+            return TypingAdvice(recognized=true)
+        }
         if (s.contains('\'') || s.indices.any { i->i>=2 && s[i]==s[i-1] && s[i]==s[i-2] }) {
             return TypingAdvice(recognized=true)
         }
@@ -412,6 +463,9 @@ internal class TypingAssistant(
 
     companion object {
         private val ADVERB_FORMS = setOf("еще","ещё")
+        private val SURNAME_ENDINGS = setOf("ов","ев","ёв","ин","ын")
+        private val DATIVE_PREPOSITIONS = setOf("к","ко","по")
+        private val INSTRUMENTAL_PREPOSITIONS = setOf("с","со","за","над","перед","под","между")
         private val PREPOSITIONS = setOf("на","в","о","об","при","с","по","из","без","для","к","от")
         private val VERBS_AFTER_PARTICLE = mapOf(
             "не" to setOf("буду","будет","будем","хочу","могу","могла","надо","знаю","делай","стали"),

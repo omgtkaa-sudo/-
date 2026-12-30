@@ -5,6 +5,7 @@ import android.content.*
 import android.graphics.Bitmap
 import android.os.*
 import android.view.*
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import org.json.*
@@ -521,6 +522,14 @@ class DeviceTestRunner:Instrumentation(){
    expect("")
   }
  }
+ private fun typeBurst(raw:String){
+  for(c in raw){
+   val p=point(if(c==' ')"space" else c.toString())
+   val down=SystemClock.uptimeMillis()
+   inject(MotionEvent.ACTION_DOWN,p,down,burst=true)
+   inject(MotionEvent.ACTION_UP,p,down,burst=true)
+  }
+ }
  private fun checkLiveContextCorrection(prefs:SharedPreferences,chat:Boolean=false){
   val previous=snapshotSettings(prefs).filterKeys{it in setOf("caps","suggestions","spellcheck","autocorrect","t9Level")}
   val field=main{activity.findViewById<EditText>(100)}
@@ -532,12 +541,7 @@ class DeviceTestRunner:Instrumentation(){
    focus(language="ru")
    if(chat)check(main{ime.currentInputEditorInfo?.inputType?.and(0x28000)==0x28000 && !ime.prose})
    val raw="не нало"
-   for(c in raw){
-    val p=point(if(c==' ')"space" else c.toString())
-    val down=SystemClock.uptimeMillis()
-    inject(MotionEvent.ACTION_DOWN,p,down,burst=true)
-    inject(MotionEvent.ACTION_UP,p,down,burst=true)
-   }
+   typeBurst(raw)
    expect(raw)
    if(!chat)await("Only the second word is marked before Space"){main{
     val text=editor().text
@@ -549,6 +553,62 @@ class DeviceTestRunner:Instrumentation(){
    expect("не надо ")
    check(main{editor().selectionStart==editor().length() && editor().selectionEnd==editor().length()})
   }finally{main{if(chat)field.setRawInputType(originalType);restoreSettings(prefs,previous)}}
+ }
+ // Feed only the editor metadata to our in-process IME. The actual field, window,
+ // connection and every touch remain in TestActivity and retain their ownership checks.
+ private fun checkDirectSpace(prefs:SharedPreferences,fast:Boolean){
+  val previous=snapshotSettings(prefs).filterKeys{it in setOf("caps","suggestions","spellcheck","autocorrect","t9Level")}
+  val field=main{activity.findViewById<EditText>(100)}
+  val originalType=main{field.inputType}
+  try{
+   main{
+    field.setRawInputType(0x2ac001)
+    check(prefs.edit().putBoolean("caps",false).putBoolean("suggestions",true)
+     .putBoolean("spellcheck",true).putBoolean("autocorrect",true).putString("t9Level","balanced").commit())
+   }
+   focus(language="ru")
+   main{
+    val service=ime
+    check(!service.prose)
+    val sample=EditorInfo().apply{
+     packageName="com.instagram.android"
+     inputType=0x2ac001
+     imeOptions=0x02000001
+     fieldId=field.id
+     initialSelStart=field.selectionStart
+     initialSelEnd=field.selectionEnd
+    }
+    service.onStartInput(sample,false)
+    service.lang="ru";service.shift=0;service.panel.showKeys();service.refresh()
+   }
+   if(fast){
+    typeBurst("не нало ")
+    expect("не надо ")
+    tap("delete");expect("не нало")
+    tap("space");expect("не нало ")
+    // Re-open our actual editor with the same input flags and its own package.
+    focus(value="не нало",language="ru")
+    tap("space");expect("не нало ")
+   }else{
+    typeBurst("не нало")
+    expect("не нало")
+    await("Space correction offered before tapping Space"){main{
+     descendants(ime.panel).filterIsInstance<TextView>().any{
+      it.isShown && it.isClickable && it.contentDescription?.toString()=="надо" &&
+       (Build.VERSION.SDK_INT<30 || it.stateDescription?.toString()=="Заменить по пробелу")
+     }
+    }}
+    tap("space");expect("не надо ")
+    chooseCandidate("Вернуть «нало»");expect("не нало ")
+   }
+   check(main{editor().selectionStart==editor().length() && editor().selectionEnd==editor().length()})
+  }finally{main{
+   field.setRawInputType(originalType)
+   restoreSettings(prefs,previous)
+   KeyboardService.current?.takeIf{activity.hasWindowFocus() && field.hasFocus() &&
+    it.currentInputEditorInfo?.packageName==targetContext.packageName && it.currentInputEditorInfo?.fieldId==field.id
+   }?.let{(activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).restartInput(field)}
+  }}
  }
  fun captureSettings(settings:Activity,name:String){
   if(noCapture)return
@@ -922,12 +982,14 @@ class DeviceTestRunner:Instrumentation(){
    }
    if(avd && !noCapture && selectedCases.contains("D56"))
     case("D56 Top row preview ink follows the left, middle and right keys"){checkTopRowPreview(prefs)}
-   if(selectedCases.contains("D57") || selectedCases.contains("D58")){
+   if(selectedCases.any{it in listOf("D57","D58","D59","D60")}){
     val previousNoCapture=noCapture
     noCapture=true
     try{
      case("D57 Live contextual correction before Space in the test editor"){checkLiveContextCorrection(prefs)}
      case("D58 Tap correction in a multiline chat field with conflicting flags"){checkLiveContextCorrection(prefs,true)}
+     case("D59 Direct metadata in the test editor, accept on Space and undo via suggestion"){checkDirectSpace(prefs,false)}
+     case("D60 Fast Space, undo via Delete and reset between chat editors"){checkDirectSpace(prefs,true)}
     }
     finally{noCapture=previousNoCapture}
    }

@@ -7,9 +7,45 @@ import kotlin.math.*
 
 object TextUnits {
  fun previous(text: String): Int { if(text.isEmpty()) return 0; val it=BreakIterator.getCharacterInstance(Locale.ROOT); it.setText(text); it.last(); val p=it.previous(); return if(p<0) text.length else text.length-p }
- private val previousWord=Regex("[\\p{L}]+(?:['’][\\p{L}]+)*\\z")
  private val followingWord=Regex("^[\\p{L}]+(?:['’][\\p{L}]+)*")
- fun wordBefore(text:String):String=previousWord.find(text)?.value.orEmpty()
+ // Scanning backwards avoids retrying an end-anchored regex at every position
+ // in a draft. Apostrophes belong to the word only when surrounded by letters.
+ internal fun wordStart(text:String,end:Int,limit:Int=0):Int {
+  var at=end
+  while(at>limit){
+   val cp=Character.codePointBefore(text,at)
+   val start=at-Character.charCount(cp)
+   if(start<limit)break
+   if(Character.isLetter(cp)){
+    at=start
+   }else if(at<end && start>limit && (text[start]=='\'' || text[start]=='’')){
+    val left=Character.codePointBefore(text,start)
+    if(!Character.isLetter(left) || start-Character.charCount(left)<limit)break
+    at=start-Character.charCount(left)
+   }else break
+  }
+  return at
+ }
+ fun wordBefore(text:String):String=text.substring(wordStart(text,text.length))
+ // A phrase rule needs the entire previous token on this line. Never use
+ // the end of a handle or URL, or reach across a newline to find a particle.
+ internal fun previousPlainWord(text:String)=plainWordsBefore(text,1).lastOrNull().orEmpty()
+ internal fun plainWordsBefore(text:String,count:Int=2):List<String>{
+  val words=ArrayList<String>(2)
+  var at=text.length
+  while(at>0 && words.size<count){
+   var end=at
+   while(end>0 && (text[end-1]==' ' || text[end-1]=='\u00a0'))end--
+   if(end==at || end==0)break
+   var start=end
+   while(start>0 && text[start-1].isLetter())start--
+   if(start==end || start>0 && !text[start-1].isWhitespace())break
+   words.add(text.substring(start,end).lowercase(Locale.ROOT))
+   at=start
+  }
+  words.reverse()
+  return words
+ }
  fun wordAfter(text:String):String=followingWord.find(text)?.value.orEmpty()
  fun completionNeedsGap(text:String):Boolean{
   val last=text.lastOrNull()?:return false
@@ -55,7 +91,8 @@ class Lexicon(context: Context) {
   val words=(corpus+additions).sortedByDescending{it.frequency}
   dictionaries[lang]=words;indices[lang]=words.associate { it.text to it.frequency }
   val prefix=HashMap<String,MutableList<String>>()
-  for(w in words) for(n in 1..min(5,w.text.length)) { val list=prefix.getOrPut(w.text.take(n)){ArrayList()}; if(list.size<8)list.add(w.text) }
+  // Longer completions use fullPrefixes below, including words beyond the top eight.
+  for(w in words) for(n in 1..min(2,w.text.length)) { val list=prefix.getOrPut(w.text.take(n)){ArrayList()}; if(list.size<8)list.add(w.text) }
   prefixes[lang]=prefix;fullPrefixes[lang]=words.groupBy{it.text.take(3)}
  } }
  private val unknownSpelling=UnknownSpelling(dictionaries)
@@ -95,7 +132,7 @@ class Lexicon(context: Context) {
     if(!adjacentSlip(raw,lang,advice))return SpellingResult.NONE
     // A real word boundary removes ambiguity. While still typing, require
     // the preceding particle, not just a prefix or the tail of another word.
-    if(after.isEmpty() && !before.trimEnd(' ','\u00a0').takeLastWhile{!it.isWhitespace()}.equals("не",true))
+    if(after.isEmpty() && TextUnits.previousPlainWord(before)!="не")
      return SpellingResult.NONE
     return SpellingResult(true,if(after.isEmpty())advice.alternatives.take(1)+candidates.take(1)
       else advice.alternatives.take(2))

@@ -17,7 +17,51 @@ object ActivityTheme {
  fun dark(c:android.content.Context):Boolean=when(c.getSharedPreferences("keyboard",0).getString("theme","system")){"light"->false;"dark"->true;else->c.resources.configuration.uiMode and 48==32}
  fun apply(a:Activity){a.setTheme(if(dark(a))android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)}
 }
+
+/** Both places to try the keyboard must describe the switches currently in effect. */
+internal class TypingGuide(prefs:SharedPreferences) {
+ private val automatic=prefs.getBoolean("autocorrect",true)
+ private val spelling=prefs.getBoolean("spellcheck",true)
+ private val predictions=prefs.getBoolean("suggestions",true)
+ private val english=prefs.getString("language","ru")=="en"
+ private val typo=if(english)"Thsi" else "Превет"
+ private val corrected=if(english)"This" else "Привет"
+ private val prefix=if(english)"hel" else "при"
+ val hint=when{
+  automatic -> "Наберите «$typo» и нажмите пробел"
+  spelling -> "Наберите «$typo» и выберите «$corrected»"
+  predictions -> "Наберите «$prefix» и выберите слово"
+  else -> "Напишите что-нибудь…"
+ }
+ val settings=when{
+  automatic -> "Т9 исправляет опечатки по пробелу. Чтобы отменить замену, нажмите ⌫."
+  spelling -> "Автозамена выключена. Нажмите на исправление над клавишами, чтобы применить его."
+  predictions -> "Автозамена выключена. Нажмите на подсказку над клавишами, чтобы дополнить слово."
+  else -> "Автозамена, подсказки и проверка орфографии выключены."
+ } + if(spelling || automatic && predictions)" Удерживайте свой вариант слева, чтобы добавить его в словарь." else ""
+ val example=when{
+  automatic -> "Введите «$typo» и нажмите пробел. Чтобы вернуть исходное слово, нажмите ⌫."
+  spelling || predictions -> "$hint над клавишами."
+  else -> "Введите любой текст. Т9 выключен."
+ }
+}
+
 class TestActivity:Activity(){
+ private val prefs by lazy{getSharedPreferences("keyboard",MODE_PRIVATE)}
+ private lateinit var typingHelp:TextView
+ private val guideChange=SharedPreferences.OnSharedPreferenceChangeListener{_,key->
+  if(key=="language" || key=="autocorrect" || key=="suggestions" || key=="spellcheck")
+   typingHelp.text=TypingGuide(prefs).example
+ }
+ override fun onResume(){
+  super.onResume()
+  typingHelp.text=TypingGuide(prefs).example
+  prefs.registerOnSharedPreferenceChangeListener(guideChange)
+ }
+ override fun onPause(){
+  prefs.unregisterOnSharedPreferenceChangeListener(guideChange)
+  super.onPause()
+ }
  override fun onCreate(state:Bundle?){
   ActivityTheme.apply(this)
   super.onCreate(state)
@@ -57,9 +101,9 @@ class TestActivity:Activity(){
    typeface=Typeface.DEFAULT_BOLD;letterSpacing=-.034f;setPadding(dp(2),dp(5),dp(2),dp(14))
    if(Build.VERSION.SDK_INT>=28)isAccessibilityHeading=true
   })
-  fun caption(message:String){col.addView(label(message,14f,muted).apply{
+  fun caption(message:String)=label(message,14f,muted).apply{
    setLineSpacing(dp(2).toFloat(),1f);setPadding(dp(12),dp(9),dp(12),dp(18))
-  })}
+  }.also{col.addView(it)}
   fun editor(idValue:Int,title:String,type:Int,action:Int)=EditText(this).apply{
    id=idValue;hint=title;inputType=type;imeOptions=action
    textSize=if(idValue==100)21f else 17f
@@ -90,7 +134,7 @@ class TestActivity:Activity(){
   val normal=InputType.TYPE_CLASS_TEXT
   val note=editor(100,"Напишите что-нибудь…",normal or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,EditorInfo.IME_ACTION_NONE)
   card().addView(note,LinearLayout.LayoutParams(-1,-2))
-  caption("Попробуйте «Превет» и пробел. Чтобы вернуть исходное слово, нажмите ⌫.")
+  typingHelp=caption(TypingGuide(prefs).example)
   col.addView(label("ДРУГИЕ ПОЛЯ",12f,muted).apply{letterSpacing=.04f;setPadding(dp(12),dp(4),0,dp(8))})
   val fields=card()
   listOf(
@@ -125,7 +169,7 @@ class VoiceActivity:Activity() {
   }
   frame.addView(TextView(this).apply{text="Голосовой ввод";textSize=27f;setTextColor(ink);typeface=Typeface.DEFAULT_BOLD})
   message=TextView(this).apply{
-   text="Микрофон нужен только для диктовки. Если распознавание на устройстве недоступно, служба Android может передавать звук на свои серверы."
+   setText(R.string.voice_privacy)
    setPadding(0,pad,0,pad);textSize=17f;setTextColor(ink)
   }
   frame.addView(message)

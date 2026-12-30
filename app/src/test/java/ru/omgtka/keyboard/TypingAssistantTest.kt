@@ -110,7 +110,7 @@ class TypingAssistantTest {
         for(s in listOf("#превет","@превет","https://превет","префикс-превет","foo.превет","mail@превет","123превет","user_превет","Тест Превет","ПРЕВЕТ","преВет","Прeвет","item=превет","привет\u0301превет")){
             set(s);key("space");equal("$s ")
         }
-        for(tail in listOf("а","’s","_name","@test.ru",".ru","25","-user","\u0301")){
+        for(tail in listOf("а","’s","_name","@test.ru",".ru","25","-user","\u0301",":443","%20","&arg")){
             set("превет$tail",6);key("space");assertEquals("превет $tail",text.toString())
         }
     }

@@ -20,6 +20,12 @@ class SetupActivity:Activity(){
  val prefs by lazy{getSharedPreferences("keyboard",MODE_PRIVATE)}
  lateinit var box:LinearLayout
  private lateinit var scroll:ScrollView
+ private lateinit var typingHelp:TextView
+ private lateinit var sample:EditText
+ private val languageChange=SharedPreferences.OnSharedPreferenceChangeListener{_,key->
+  if(key=="language")updateTypingGuide()
+ }
+ private var firstResume=true
  private var dark=false
  private val bg get()=if(dark)Color.BLACK else 0xFFF2F2F7.toInt()
  private val surface get()=if(dark)0xFF1C1C1E.toInt()else Color.WHITE
@@ -33,7 +39,21 @@ class SetupActivity:Activity(){
   typeface=Typeface.create("sans-serif",if(bold)Typeface.BOLD else Typeface.NORMAL)
  }
  override fun onCreate(state:Bundle?){ActivityTheme.apply(this);super.onCreate(state);render()}
- override fun onResume(){super.onResume();if(::box.isInitialized)render()}
+ override fun onResume(){
+  super.onResume()
+  prefs.registerOnSharedPreferenceChangeListener(languageChange)
+  // onCreate has already built the screen. Refresh the connection when returning from Android.
+  if(firstResume)firstResume=false else render()
+ }
+ override fun onPause(){
+  prefs.unregisterOnSharedPreferenceChangeListener(languageChange)
+  super.onPause()
+ }
+ private fun updateTypingGuide(){
+  val guide=TypingGuide(prefs)
+  typingHelp.text=guide.settings
+  sample.hint=guide.hint
+ }
  private fun refreshKeyboard(){KeyboardService.current?.let{service->runCatching{service.panel.showKeys();service.refresh()}}}
  fun render(){
   val previous=if(::scroll.isInitialized)scroll.scrollY else 0
@@ -91,10 +111,9 @@ class SetupActivity:Activity(){
    val count=prefs.getStringSet("personalWords",emptySet()).orEmpty().size
    action(this,"Личный словарь",if(count==0)"Пусто"else count.toString()){editPersonalWords()}
   }
-  footer("Пробел принимает выделенное слово. Чтобы отменить замену, нажмите ⌫. Удерживайте свой вариант слева, чтобы добавить его в словарь.")
+  typingHelp=footer("")
   group("ПРОВЕРКА НАБОРА"){
-   val sample=EditText(this@SetupActivity).apply{
-    hint="Наберите «Превет» и пробел"
+   sample=EditText(this@SetupActivity).apply{
     contentDescription="Попробовать Т9"
     textSize=17f
     setTextColor(ink);setHintTextColor(muted)
@@ -110,6 +129,7 @@ class SetupActivity:Activity(){
    addView(sample,LinearLayout.LayoutParams(-1,-2))
    action(this,"Попробовать набор",icon="text"){startActivity(Intent(this@SetupActivity,TestActivity::class.java))}
   }
+  updateTypingGuide()
   footer(if(active)"Клавиатура активна. Пробный текст не сохраняется."else "Выберите «Клавиатура omg_tka 3D» в Android, чтобы проверить Т9.")
   if(active)connection()
   group("ОФОРМЛЕНИЕ"){
@@ -166,7 +186,9 @@ class SetupActivity:Activity(){
   val group=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;background=shape(surface);clipToOutline=true}
   group.content();box.addView(group,LinearLayout.LayoutParams(-1,-2))
  }
- private fun footer(value:String,center:Boolean=false){box.addView(label(value,13f,muted).apply{setLineSpacing(dp(3).toFloat(),1f);setPadding(dp(16),dp(9),dp(16),0);if(center)gravity=Gravity.CENTER})}
+ private fun footer(value:String,center:Boolean=false)=label(value,13f,muted).apply{
+  setLineSpacing(dp(3).toFloat(),1f);setPadding(dp(16),dp(9),dp(16),0);if(center)gravity=Gravity.CENTER
+ }.also{box.addView(it)}
  private fun row(group:LinearLayout):LinearLayout{
   if(group.childCount>0)group.addView(View(this).apply{setBackgroundColor(if(dark)0xFF38383A.toInt()else 0xFFE2E2E7.toInt())},LinearLayout.LayoutParams(-1,maxOf(1,dp(1)/2)).apply{marginStart=dp(16)})
   val row=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;minimumHeight=dp(51);setPadding(dp(16),dp(9),dp(16),dp(9));background=RippleDrawable(ColorStateList.valueOf(if(dark)0x22FFFFFF else 0x18000000),null,shape(Color.WHITE,0))}
@@ -174,32 +196,68 @@ class SetupActivity:Activity(){
  }
  private fun action(group:LinearLayout,title:String,value:String="",icon:String?=null,block:()->Unit){
   val row=row(group)
+  row.isBaselineAligned=false
   if(icon!=null)row.addView(SettingsGlyph(this,icon,when(icon){"theme"->0xFF5856D6.toInt();"hand"->0xFFAF52DE.toInt();"lock"->0xFF34A853.toInt();"emoji"->0xFFFF9500.toInt();"text"->0xFF8E8E93.toInt();else->0xFF007AFF.toInt()}),LinearLayout.LayoutParams(dp(29),dp(29)).apply{marginEnd=dp(12)})
-  row.addView(label(title),LinearLayout.LayoutParams(0,-2,1f))
-  if(value.isNotEmpty())row.addView(label(value,16f,muted).apply{maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END;maxWidth=minOf(dp(140),(resources.displayMetrics.widthPixels*.36f).toInt())},LinearLayout.LayoutParams(-2,-2).apply{marginStart=dp(8)})
+  val labels=if(value.isEmpty())label(title) else actionLabels(title,value)
+  row.addView(labels,LinearLayout.LayoutParams(0,-2,1f))
   row.addView(Chevron(this,muted),LinearLayout.LayoutParams(dp(10),dp(20)).apply{marginStart=dp(10)})
   row.isClickable=true;row.isFocusable=true;row.contentDescription=listOf(title,value).filter{it.isNotBlank()}.joinToString(", ")
   row.accessibilityDelegate=object:View.AccessibilityDelegate(){override fun onInitializeAccessibilityNodeInfo(host:View,info:AccessibilityNodeInfo){super.onInitializeAccessibilityNodeInfo(host,info);info.className="android.widget.Button"}}
   row.setOnClickListener{block()}
+ }
+ // Use the row's actual width after the icon and chevron, including in split screen.
+ private fun actionLabels(title:String,value:String):View{
+  val name=label(title)
+  val detail=label(value,16f,muted)
+  return object:LinearLayout(this){
+   init{
+    gravity=Gravity.CENTER_VERTICAL
+    importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    addView(name,LayoutParams(-2,-2))
+    addView(Space(context),LayoutParams(0,0,1f))
+    addView(detail,LayoutParams(-2,-2))
+   }
+   override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
+    val required=name.paint.measureText(title)+detail.paint.measureText(value)+dp(9)
+    orientation=if(MeasureSpec.getMode(widthMeasureSpec)!=MeasureSpec.UNSPECIFIED &&
+      required>MeasureSpec.getSize(widthMeasureSpec))VERTICAL else HORIZONTAL
+    super.onMeasure(widthMeasureSpec,heightMeasureSpec)
+   }
+  }
  }
  private fun toggle(group:LinearLayout,title:String,key:String,default:Boolean){
   val row=row(group);val toggle=IosToggle(this,prefs.getBoolean(key,default))
   row.addView(label(title),LinearLayout.LayoutParams(0,-2,1f));row.addView(toggle,LinearLayout.LayoutParams(dp(51),dp(31)).apply{marginStart=dp(12)})
   row.isClickable=true;row.isFocusable=true;row.contentDescription=title
   row.accessibilityDelegate=object:View.AccessibilityDelegate(){override fun onInitializeAccessibilityNodeInfo(host:View,info:AccessibilityNodeInfo){super.onInitializeAccessibilityNodeInfo(host,info);info.className="android.widget.Switch";info.isCheckable=true;info.isChecked=toggle.checked}}
-  row.setOnClickListener{toggle.setChecked(!toggle.checked);prefs.edit().putBoolean(key,toggle.checked).apply();refreshKeyboard();row.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)}
+  row.setOnClickListener{
+   toggle.setChecked(!toggle.checked)
+   prefs.edit().putBoolean(key,toggle.checked).apply()
+   if(key=="autocorrect" || key=="suggestions" || key=="spellcheck")updateTypingGuide()
+   refreshKeyboard()
+   row.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+  }
  }
  private fun sheet(title:String):Pair<Dialog,LinearLayout>{
   val dialog=Dialog(this);dialog.window?.requestFeature(Window.FEATURE_NO_TITLE)
   val content=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;background=shape(surface,22);setPadding(0,dp(10),0,dp(26))}
   content.addView(View(this).apply{background=shape(if(dark)0xFF5A5A60.toInt()else 0xFFC7C7CC.toInt(),3)},LinearLayout.LayoutParams(dp(36),dp(5)).apply{gravity=Gravity.CENTER_HORIZONTAL;bottomMargin=dp(19)})
-  content.addView(label(title,21f,ink,true).apply{gravity=Gravity.CENTER;setPadding(dp(20),0,dp(20),dp(20))})
+  content.addView(label(title,21f,ink,true).apply{
+   gravity=Gravity.CENTER;setPadding(dp(20),0,dp(20),dp(20))
+   if(Build.VERSION.SDK_INT>=28)isAccessibilityHeading=true
+  })
   val scroll=ScrollView(this).apply{isVerticalScrollBarEnabled=false;addView(content)}
   dialog.setContentView(scroll);dialog.window?.apply{setBackgroundDrawableResource(android.R.color.transparent);setLayout(-1,-2);setGravity(Gravity.BOTTOM);setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)}
   return dialog to content
  }
  private fun sheetButton(group:LinearLayout,title:String,color:Int=ink,block:()->Unit){
   val item=label(title,18f,color).apply{gravity=Gravity.CENTER;minimumHeight=dp(52);setPadding(dp(20),dp(12),dp(20),dp(12));isClickable=true;isFocusable=true;background=RippleDrawable(ColorStateList.valueOf(0x18000000),null,shape(Color.WHITE,0));setOnClickListener{block()}}
+  item.accessibilityDelegate=object:View.AccessibilityDelegate(){
+   override fun onInitializeAccessibilityNodeInfo(host:View,info:AccessibilityNodeInfo){
+    super.onInitializeAccessibilityNodeInfo(host,info)
+    info.className="android.widget.Button"
+   }
+  }
   group.addView(item,LinearLayout.LayoutParams(-1,-2))
  }
  private fun choices(title:String,labels:List<String>,values:List<String>,key:String,default:String){
@@ -278,7 +336,7 @@ class SetupActivity:Activity(){
   sheetButton(content,"Сохранить",blue){
    val words=PersonalWords.parse(input.text.toString())
    if(words==null){
-    description.text="Введите по одному слову длиной от 2 до 32 букв. Подойдут русские или английские буквы и апостроф."
+    description.setText(R.string.personal_word_error)
     description.setTextColor(if(dark)0xFFFF827A.toInt()else 0xFFAD2C28.toInt())
    }else{
     prefs.edit().putStringSet("personalWords",words).apply()
@@ -291,10 +349,46 @@ class SetupActivity:Activity(){
  fun editReplacements(){
   val current=runCatching{JSONObject(prefs.getString("replacements","{}")?:"{}")}.getOrDefault(JSONObject())
   val (dialog,content)=sheet("Замена текста")
-  content.addView(label("Каждое сокращение — с новой строки.\nНапример: спс=Спасибо!",14f,muted).apply{setPadding(dp(20),0,dp(20),dp(12))})
-  val input=EditText(this).apply{setTextColor(ink);setHintTextColor(muted);textSize=17f;background=shape(bg,10);setPadding(dp(14),dp(12),dp(14),dp(12));minLines=4;maxLines=7;gravity=Gravity.TOP;inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO;isSaveEnabled=false;hint="адр=Ваш адрес";setText(current.keys().asSequence().joinToString("\n"){it+"="+current.optString(it)})}
+  content.addView(label("Каждое сокращение пишите с новой строки. Например, спс=Спасибо!",14f,muted).apply{setPadding(dp(20),0,dp(20),dp(12))})
+  val input=EditText(this).apply{
+   setTextColor(ink);setHintTextColor(muted);textSize=17f;background=shape(bg,10)
+   setPadding(dp(14),dp(12),dp(14),dp(12));minLines=4;maxLines=7;gravity=Gravity.TOP
+   inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+   importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO;isSaveEnabled=false
+   hint="адр=Ваш адрес";contentDescription="Сокращения и замены"
+   setText(current.keys().asSequence().joinToString("\n"){it+"="+current.optString(it)})
+  }
   content.addView(input,LinearLayout.LayoutParams(-1,-2).apply{marginStart=dp(16);marginEnd=dp(16)})
-  sheetButton(content,"Сохранить",blue){val result=JSONObject();input.text.toString().lineSequence().forEach{val at=it.indexOf('=');if(at>0&&it.take(at).isNotBlank())result.put(it.take(at).trim(),it.drop(at+1))};prefs.edit().putString("replacements",result.toString()).apply();dialog.dismiss()}
+  sheetButton(content,"Сохранить",blue){
+   // Validate every line before replacing the saved map. Values can contain '='.
+   val result=JSONObject()
+   var start=0
+   for((index,raw) in input.text.toString().splitToSequence('\n').withIndex()){
+    val line=raw.removeSuffix("\r")
+    if(line.isNotBlank()){
+     val key=line.substringBefore('=').trim()
+     val value=line.substringAfter('=',"")
+     val problem=when{
+      '=' !in line -> "Разделите сокращение и замену знаком =."
+      key.isEmpty() -> "Перед знаком = нужно сокращение."
+      value.isBlank() -> "После знака = нужен текст замены."
+      result.has(key) -> "Такое сокращение уже есть выше."
+      TextUnits.wordBefore(key)!=key -> "Сокращение должно быть одним словом из букв."
+      else -> null
+     }
+     if(problem!=null){
+      input.requestFocus()
+      input.setSelection(start,start+line.length)
+      input.error="Строка ${index+1}. $problem"
+      return@sheetButton
+     }
+     result.put(key,value)
+    }
+    start+=raw.length+1
+   }
+   prefs.edit().putString("replacements",result.toString()).apply()
+   dialog.dismiss();refreshKeyboard()
+  }
   sheetButton(content,"Отмена",muted){dialog.dismiss()};dialog.show();dialog.window?.setLayout(-1,-2)
  }
 }

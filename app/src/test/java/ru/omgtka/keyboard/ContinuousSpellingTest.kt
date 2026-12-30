@@ -152,6 +152,106 @@ class ContinuousSpellingTest {
         assertNull(suggestion("надо"));marked()
     }
 
+    // Synthetic editor metadata. No connection to a third-party application.
+    private fun direct(value:String="",pos:Int=value.length,lang:String="ru",
+                       flags:Int=0x2ac001,options:Int=0x02000001,owner:String="com.instagram.android"){
+        ime.editor.packageName=owner
+        ime.editor.imeOptions=options
+        ime.prefs.edit().putBoolean("caps",false).commit()
+        put(value,pos,flags,lang)
+    }
+
+    @Test fun directSpaceAcceptsTheHighlightedWordAndUndoIsStable(){
+        direct();type("не нало");settle()
+        unchanged("не нало");marked(3 until 7)
+        assertEquals("Заменить по пробелу",suggestion("надо")!!.stateDescription)
+        key("space");settle();unchanged("не надо ");marked()
+        suggestion("Вернуть «нало»")!!.performClick();settle()
+        unchanged("не нало ");marked(3 until 7)
+        direct("Нет, не ");type("нало ");unchanged("Нет, не надо ")
+        key("delete");settle();unchanged("Нет, не нало")
+        key("space");settle();unchanged("Нет, не нало ")
+        assertNotNull(suggestion("надо"))
+        direct("не ");type("нало ");unchanged("не надо ")
+    }
+
+    @Test fun directFastTypingUsesBothLanguagesWithoutNeedingTheSuggestionWorker(){
+        direct()
+        type("не нало превет спасиба ашибка ".repeat(10))
+        unchanged("не надо привет спасибо ошибка ".repeat(10))
+        direct(lang="en");type("thsi ");unchanged("this ")
+        key("delete");unchanged("thsi")
+        direct("не ");type("нало");settle()
+        type("ги ");settle();unchanged("не налоги ");marked()
+    }
+
+    @Test fun directIsReadyForTheFirstSpaceWhileTheIndexIsLoading(){
+        val saved=ime.lexicon
+        try {
+            ime.lexicon=null
+            direct();type("не нало ");unchanged("не надо ")
+            key("delete");unchanged("не нало")
+            direct("@не нало");key("space");unchanged("@не нало ")
+            direct("не налоги");key("space");unchanged("не налоги ")
+            ime.prefs.edit().putString("t9Level","careful").commit()
+            direct("не нало");key("space");unchanged("не нало ")
+        }finally{ime.lexicon=saved}
+    }
+
+    @Test fun directDoesNotOverrideExplicitPreferencesAndReservesSpaceForCorrection(){
+        ime.prefs.edit().putBoolean("autocorrect",false).commit()
+        direct("не нало");key("space");settle();unchanged("не нало ")
+        suggestion("надо")!!.performClick();settle();unchanged("не надо ")
+        ime.prefs.edit().putBoolean("autocorrect",true).putString("t9Level","careful").commit()
+        direct("не нало");key("space");settle();unchanged("не нало ")
+        assertNotNull(suggestion("надо"))
+        ime.prefs.edit().putString("t9Level","balanced").putBoolean("suggestions",false)
+            .putBoolean("spellcheck",false).commit()
+        direct("не нало");key("space");unchanged("не надо ")
+        key("delete");unchanged("не нало")
+        ime.prefs.edit().putStringSet("personalWords",setOf("нало","превет")).commit()
+        direct("не нало");key("space");unchanged("не нало ")
+        direct("превет");key("space");unchanged("превет ")
+    }
+
+    @Test fun directPreservesHandlesHashtagsLinksAndExistingWords(){
+        for(word in listOf("@превет","#превет","https://превет","test.превет","фото_превет",
+            "123превет","превет42","не налог","не налоги","не наложить","не надо","не мало","ПРЕВЕТ",
+            "не\nнало","@не нало","#не нало","https://не нало","@уже ствло","на\nэнтущиащме")){
+            direct(word);key("space");unchanged(word+" ")
+        }
+        direct("преветик",pos=6);key("space");unchanged("превет ик",7)
+        direct("не нало");key("?");unchanged("не нало?")
+        direct("не нало");key("space");key("?");unchanged("не надо?")
+        key("delete");unchanged("не нало")
+        direct("не нало");settle();suggestion("надо")!!.performClick()
+        key("space");unchanged("не надо ")
+    }
+
+    @Test fun directIsScopedToTheIntendedFieldAndResetBetweenSessions(){
+        direct("не нало");key("space");unchanged("не надо ")
+        for(other in listOf("test.editor","com.instagram.android.other","my.com.instagram.android")){
+            direct("не нало",owner=other);key("space");unchanged("не нало ")
+        }
+        for(flags in listOf(0x2ac001 or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            0x2ac001 or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            0x2ac001 or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            0x2ac001 or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            0x2ac001 or InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+            0x2ac001 or InputType.TYPE_TEXT_VARIATION_URI,0x2ac001 or InputType.TYPE_TEXT_VARIATION_FILTER,
+            0x2ac001 or InputType.TYPE_TEXT_VARIATION_PERSON_NAME,0x2ac001 or InputType.TYPE_TEXT_FLAG_AUTO_COMPLETE,
+            0x2ac001 and InputType.TYPE_TEXT_FLAG_AUTO_CORRECT.inv(),0x2ac001 and InputType.TYPE_TEXT_FLAG_MULTI_LINE.inv(),
+            InputType.TYPE_CLASS_NUMBER,InputType.TYPE_CLASS_PHONE)){
+            direct("не нало",flags=flags);key("space");unchanged("не нало ")
+        }
+        for(option in listOf(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING,
+            android.view.inputmethod.EditorInfo.IME_FLAG_FORCE_ASCII,android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH)){
+            direct("не нало",options=option);key("space");unchanged("не нало ")
+        }
+        direct("не нало");key("space");unchanged("не надо ")
+        direct("не надо ",owner="test.editor");key("delete");unchanged("не надо")
+    }
+
     @Test fun completedTypoCanBeFixedOnceWithFormattingAndUndo(){
         ime.prefs.edit().putBoolean("autocorrect",false).commit()
         put("Вот ашибка")
