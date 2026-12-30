@@ -42,7 +42,7 @@ class DeviceTestRunner:Instrumentation(){
  fun await(label:String,timeout:Long=if(avd)24000 else 6000,condition:()->Boolean){val deadline=SystemClock.uptimeMillis()+timeout;while(SystemClock.uptimeMillis()<deadline){if(condition())return;SystemClock.sleep(30)};error("Timeout: $label")}
  fun editor()=activity.findViewById<EditText>(fieldId)
  fun text()=main{editor().text.toString()}
- fun focus(id:Int=100,value:String="",language:String="en"){
+ fun focus(id:Int=100,value:String="",language:String="en",keepCase:Boolean=false){
   fieldId=id
   check(automation.rootInActiveWindow?.packageName?.toString()==targetContext.packageName){"Test interrupted: own app is not foreground"}
   val restartFrom=main{
@@ -67,7 +67,7 @@ class DeviceTestRunner:Instrumentation(){
    }.getOrDefault(false)}==true}
   }
   SystemClock.sleep(300)
-  main{check(ime.panel.isShown);ime.lang=language;ime.shift=0;ime.layer=if(ime.inputLayout.kind==InputKind.TEXT)0 else 1;ime.panel.showKeys();ime.refresh()};waitForIdleSync();SystemClock.sleep(180)
+  main{check(ime.panel.isShown);ime.lang=language;if(!keepCase)ime.shift=0;ime.layer=if(ime.inputLayout.kind==InputKind.TEXT)0 else 1;ime.panel.showKeys();ime.refresh()};waitForIdleSync();SystemClock.sleep(180)
  }
  fun point(key:String):Pair<Float,Float> {
   var center:Pair<Float,Float>?=null
@@ -111,14 +111,14 @@ class DeviceTestRunner:Instrumentation(){
  fun descendants(view:android.view.ViewGroup):List<View> = (0 until view.childCount).flatMap{val child=view.getChildAt(it);listOf(child)+if(child is android.view.ViewGroup)descendants(child)else emptyList()}
  fun tapView(view:View){val p=main{check(view.isShown && view.rootView===ime.panel.rootView && view.width>0 && view.height>0){"Detached test button"};val loc=IntArray(2);view.getLocationOnScreen(loc);loc[0]+view.width/2f to loc[1]+view.height/2f};val down=SystemClock.uptimeMillis();inject(0,p,down);inject(1,p,down);waitForIdleSync()}
  fun swipe(word:String){val route=main{val v=ime.panel.keys;val loc=IntArray(2);v.getLocationOnScreen(loc);val g=v.gestureLayout();val centers=word.fold(emptyList<GesturePoint>()){a,c->val p=g.centers.getValue(c);if(a.lastOrNull()==p)a else a+p};SpatialGestureDecoder.resample(centers,40).map{it.x+loc[0] to it.y+loc[1]}};val down=SystemClock.uptimeMillis();inject(0,route.first(),down);for(p in route.drop(1)){SystemClock.sleep(9);inject(2,p,down)};inject(1,route.last(),down)}
- fun expect(value:String){
+ fun expect(value:String,stage:String=""){
   try{await("Expected synthetic text '$value'"){text()==value}}
   catch(problem:IllegalStateException){
    // The test editor contains only fixed examples. Report lengths and the
    // first mismatching index without ever copying a field's contents.
    val actual=text()
    val index=value.commonPrefixWith(actual).length
-   throw IllegalStateException("Mismatch at index $index of ${value.length}, actual length ${actual.length}",problem)
+   throw IllegalStateException("$stage mismatch at index $index of ${value.length}, actual length ${actual.length}",problem)
   }
  }
  fun chooseCandidate(value:String){
@@ -439,7 +439,7 @@ class DeviceTestRunner:Instrumentation(){
  }
  private fun snapshotSettings(prefs:SharedPreferences):Map<String,Any?> {
   val keys=listOf("theme","language","recent","hand","spellcheck","autocorrect",
-   "suggestions","popup","haptic","personalWords","layoutCorrection","caps","period","smartSpacing","t9Level")
+    "suggestions","popup","haptic","personalWords","layoutCorrection","caps","period","smartSpacing","t9Level")
   val values=prefs.all
   return keys.associateWith{key->values[key].let{if(it is Set<*>)it.toSet() else it}}
  }
@@ -530,6 +530,138 @@ class DeviceTestRunner:Instrumentation(){
    inject(MotionEvent.ACTION_UP,p,down,burst=true)
   }
  }
+ private fun writingChecks(prefs:SharedPreferences){
+  val previous=snapshotSettings(prefs).filterKeys{it in setOf("caps","autocorrect","suggestions","spellcheck","t9Level")}
+  val field=main{activity.findViewById<EditText>(100)}
+  val originalType=main{field.inputType}
+  try{
+   main{check(prefs.edit().putBoolean("caps",false).putBoolean("autocorrect",true).putBoolean("suggestions",true)
+     .putBoolean("spellcheck",true).putString("t9Level","balanced").commit())}
+   case("D61 Russian names and cities with inflection, preview, undo and rejection"){
+    focus(value="привет ",language="ru")
+    typeBurst("иван")
+    await("Capitalized name offered before Space"){main{
+     descendants(ime.panel).filterIsInstance<TextView>().any{
+      it.isShown && it.isClickable && it.contentDescription?.toString()=="Иван" &&
+       (Build.VERSION.SDK_INT<30 || it.stateDescription?.toString()=="Заменить по пробелу")
+     }
+    }}
+    tap("space");expect("привет Иван ","name on space")
+    tap("delete");expect("привет иван","restore typed name")
+    tap("space");expect("привет иван ","confirmed lowercase")
+    typeBurst("из москвы ");expect("привет иван из Москвы ","city case")
+   }
+   case("D62 Full city names and English capitalization"){
+    focus(value="живу в ",language="ru");typeBurst("нижнем новгороде ")
+    expect("живу в Нижнем Новгороде ","multiword city")
+    tap("delete");expect("живу в нижнем новгороде","full city undo")
+    focus(value="я в санкт-петербурге",language="ru");tap("space");expect("я в Санкт-Петербурге ","hyphenated city")
+    focus(value="hi ",language="en");typeBurst("john in new york ");expect("hi John in New York ","English")
+   }
+   case("D63 Fast joined and spaced hyphens, safe homonyms and one-tap opt-in"){
+    focus(language="ru");typeBurst("както ктонибудь коечто порусски ")
+    expect("как-то кто-нибудь кое-что по-русски ","hyphen family")
+    tap("delete");expect("как-то кто-нибудь кое-что порусски","restore joined word")
+    focus(value="как ",language="ru");typeBurst("то");chooseCandidate("как-то");expect("как-то ","two-word tap")
+    chooseCandidate("Вернуть «как то»");expect("как то ","two-word undo")
+    focus(value="по ",language="ru");typeBurst("новому адресу ");expect("по новому адресу ","preposition")
+   }
+   case("D64 Same Space rules in a message editor advertising conflicting flags"){
+    try{
+     main{field.setRawInputType(0x2ac001)}
+     focus(language="ru")
+     check(main{!ime.prose && ime.currentInputEditorInfo?.packageName==targetContext.packageName})
+     typeBurst("иван както приехал из казани ")
+     expect("Иван как-то приехал из Казани ","message field")
+     tap("delete");expect("Иван как-то приехал из казани","message undo")
+    }finally{main{field.setRawInputType(originalType)}}
+   }
+   case("D65 Lowercase nouns and handles survive ordinary Space"){
+    focus(language="ru");typeBurst("вера в себя и новый роман ")
+    expect("вера в себя и новый роман ","homonyms")
+    focus(value="ссылка @москва",language="ru");tap("space");expect("ссылка @москва ","handle")
+    focus(value="окно не мыто",language="ru");tap("space");expect("окно не мыто ","adjective")
+   }
+   case("D66 Whole phrase correction on tap preserves the rest of the draft"){
+    focus(value="был в нижнем ",language="ru")
+    typeBurst("новгороде");chooseCandidate("Нижнем Новгороде")
+    expect("был в Нижнем Новгороде ","whole city picked")
+    tap("delete");expect("был в нижнем новгороде","whole city restored")
+    tap("space");expect("был в нижнем новгороде ","whole city rejected")
+   }
+   case("D67 Name fields capitalize each initial without dictionary replacement"){
+    try{
+     main{
+      check(prefs.edit().putBoolean("caps",true).commit())
+      field.setRawInputType(android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PERSON_NAME)
+     }
+     focus(language="ru",keepCase=true)
+     expectSentence("","Иван");tap("space")
+     expectSentence("Иван ","Превет");tap("space")
+     expect("Иван Превет ","original spelling preserved")
+     check(main{!ime.prose})
+    }finally{
+     main{field.setRawInputType(originalType);check(prefs.edit().putBoolean("caps",false).commit())}
+    }
+   }
+   case("D68 A full editor cannot truncate a correction or a longer undo"){
+    val filters=main{field.filters}
+    try{
+     main{field.filters=arrayOf(android.text.InputFilter.LengthFilter(6))}
+     focus(value="както",language="ru");tap("space");expect("както ","no partial word")
+     focus(value="прийду",language="ru");tap("space");expect("приду ","correction fits")
+     // Immediate undo and cursor undo have the same label. The old button
+     // deliberately discards stale clicks until the new selection is rendered.
+     val rendered=KeyboardPanel::class.java.getDeclaredField("candidateContext").apply{isAccessible=true}
+     main{field.setSelection(2)}
+     val waitingAt=SystemClock.uptimeMillis()
+     var sawStale=false
+     await("Undo belongs to the new cursor position"){main{
+      val selection=ime.candidateContext()
+      val button=descendants(ime.panel).filterIsInstance<TextView>().firstOrNull{
+       it.isShown && it.isClickable && it.contentDescription?.toString()=="Вернуть «прийду»"
+      }
+      val current=selection.before=="пр" && selection.after=="иду " && selection.selected.isNullOrEmpty() &&
+        field.selectionStart==2 && field.selectionEnd==2 && rendered.get(ime.panel)==selection
+      if(button!=null && !current)sawStale=true
+      current && button!=null && button.width>0 && button.height>0 && !button.isLayoutRequested
+     }}
+     sendStatus(0,Bundle().apply{
+      putString("undoSelectionReadyMs",(SystemClock.uptimeMillis()-waitingAt).toString())
+      putString("staleUndoLabel",sawStale.toString())
+     })
+     chooseCandidate("Вернуть «прийду»")
+     try{await("Cursor has left the middle of the word"){main{field.selectionStart==5 && field.selectionEnd==5}}}
+     catch(problem:IllegalStateException){
+      val diagnostic=main{"start="+field.selectionStart+" end="+field.selectionEnd+
+        " length="+field.length()+" intact="+(field.text.toString()=="приду ")}
+      throw IllegalStateException("Full field undo: "+diagnostic,problem)
+     }
+     expect("приду ","undo would truncate")
+     focus(value="превет",language="ru");tap("space");expect("превет","no room for separator")
+     main{field.filters=arrayOf(android.text.InputFilter.LengthFilter(10))}
+     focus(value="thank  Tom",language="en")
+     main{field.setSelection(6)}
+     await("cursor between spaces"){main{ime.candidateContext().before=="thank "}}
+     main{ime.pickCandidate("you")};waitForIdleSync()
+     expect("thank  Tom","preserve both spaces")
+     main{field.filters=arrayOf(android.text.InputFilter.LengthFilter(9))}
+     focus(value="say hello",language="en")
+     main{check(!ime.isDecodingGesture);ime.swipe("helo".toList())}
+     await("full field swipe"){main{!ime.isDecodingGesture}}
+     tap("delete");expect("say hell","no deletion of existing word")
+     main{field.filters=filters}
+     focus(value="say there",language="en")
+     main{field.setSelection(4)}
+     await("cursor before right word"){main{ime.candidateContext().before=="say "}}
+     main{ime.swipe("helo".toList())}
+     expect("say hello there","swipe into draft")
+     main{ime.pickCandidate("hello");ime.key(".")}
+     expect("say hello. there","preserve next word")
+    }finally{main{field.filters=filters}}
+   }
+  }finally{main{field.setRawInputType(originalType);restoreSettings(prefs,previous)}}
+ }
  private fun checkLiveContextCorrection(prefs:SharedPreferences,chat:Boolean=false){
   val previous=snapshotSettings(prefs).filterKeys{it in setOf("caps","suggestions","spellcheck","autocorrect","t9Level")}
   val field=main{activity.findViewById<EditText>(100)}
@@ -588,7 +720,7 @@ class DeviceTestRunner:Instrumentation(){
     tap("space");expect("не нало ")
     // Re-open our actual editor with the same input flags and its own package.
     focus(value="не нало",language="ru")
-    tap("space");expect("не нало ")
+    tap("space");expect("не надо ")
    }else{
     typeBurst("не нало")
     expect("не нало")
@@ -767,11 +899,12 @@ class DeviceTestRunner:Instrumentation(){
     try{
      main{ime.prefs.edit().putBoolean("autocorrect",false).putBoolean("suggestions",true).putBoolean("spellcheck",true).commit()}
      focus(language="ru",value="Вот ашибка")
-     tap("space");expect("Вот ашибка ")
-     chooseCandidate("ошибка");expect("Вот ошибка ")
-     chooseCandidate("Вернуть «ашибка»");expect("Вот ашибка ")
-     chooseCandidate("ошибка");expect("Вот ошибка ")
-     tap("layer");tap(".");expect("Вот ошибка.")
+     waitForIdleSync()
+     tap("space");expect("Вот ашибка ","initial space")
+     chooseCandidate("ошибка");expect("Вот ошибка ","pick after space")
+     chooseCandidate("Вернуть «ашибка»");expect("Вот ашибка ","undo on strip")
+     chooseCandidate("ошибка");expect("Вот ошибка ","pick again")
+     tap("layer");tap(".");expect("Вот ошибка.","punctuation")
     }finally{main{ime.prefs.edit().putBoolean("autocorrect",original).commit()}}
    }
    case("D54 Correct a short typo and preserve the original on undo"){
@@ -982,14 +1115,15 @@ class DeviceTestRunner:Instrumentation(){
    }
    if(avd && !noCapture && selectedCases.contains("D56"))
     case("D56 Top row preview ink follows the left, middle and right keys"){checkTopRowPreview(prefs)}
-   if(selectedCases.any{it in listOf("D57","D58","D59","D60")}){
+   if(selectedCases.any{it in listOf("D57","D58","D59","D60","D61","D62","D63","D64","D65","D66","D67","D68")}){
     val previousNoCapture=noCapture
     noCapture=true
     try{
      case("D57 Live contextual correction before Space in the test editor"){checkLiveContextCorrection(prefs)}
      case("D58 Tap correction in a multiline chat field with conflicting flags"){checkLiveContextCorrection(prefs,true)}
      case("D59 Direct metadata in the test editor, accept on Space and undo via suggestion"){checkDirectSpace(prefs,false)}
-     case("D60 Fast Space, undo via Delete and reset between chat editors"){checkDirectSpace(prefs,true)}
+     case("D60 Fast Space, undo via Delete and identical behavior across chat editors"){checkDirectSpace(prefs,true)}
+     if(selectedCases.any{it in listOf("D61","D62","D63","D64","D65","D66","D67","D68")})writingChecks(prefs)
     }
     finally{noCapture=previousNoCapture}
    }

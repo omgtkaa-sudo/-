@@ -26,6 +26,27 @@ class SpellingTest {
  private fun spans()=text.getSpans(0,text.length,SuggestionSpan::class.java)
  private fun mark(){ime.applySpelling(ime.candidateContext(),listOf("this"))}
  @Test fun identifiesEnglishAndRussianTypos(){assertTrue(ime.lexicon!!.spellingSuggestions("thsi","en").contains("this"));assertTrue(ime.lexicon!!.spellingSuggestions("превет","ru").contains("привет"))}
+ @Test fun unknownAbsoluteOffsetsStillUseOneSnapshot(){
+  var readCount=0
+  ime.input=object:BaseInputConnection(View(ime),true){
+   override fun getSurroundingText(beforeLength:Int,afterLength:Int,flags:Int):android.view.inputmethod.SurroundingText {
+    readCount++
+    return android.view.inputmethod.SurroundingText("before word after",7,11,-1)
+   }
+  }
+  val snapshot=ime.candidateContext()
+  assertEquals(1,readCount);assertEquals("before ",snapshot.before);assertEquals(" after",snapshot.after)
+  assertEquals("word",snapshot.selected);assertNull(snapshot.cursor)
+ }
+ @Test fun unsupportedSnapshotIsNotRetriedWithinOneRefresh(){
+  var reads=0
+  ime.input=object:BaseInputConnection(View(ime),true){
+   override fun getSurroundingText(beforeLength:Int,afterLength:Int,flags:Int):android.view.inputmethod.SurroundingText?{reads++;return null}
+  }
+  set("hello world",5)
+  val snapshot=ime.candidateContext()
+  assertEquals(1,reads);assertEquals("hello",snapshot.before);assertEquals(" world",snapshot.after)
+ }
  @Test fun userScreenshotExamplesHaveCorrections(){assertTrue(ime.lexicon!!.spellingSuggestions("Амлет","ru").contains("Омлет"));assertTrue(ime.lexicon!!.spellingSuggestions("Ашибка","ru").contains("Ошибка"))}
  @Test fun atomicContextPreservesReverseSelectionAndAbsoluteOffset(){ime.input=object:BaseInputConnection(View(ime),true){override fun getSurroundingText(beforeLength:Int,afterLength:Int,flags:Int)=android.view.inputmethod.SurroundingText("leftwordright",8,4,100)};val context=ime.candidateContext();assertEquals("left",context.before);assertEquals("word",context.selected);assertEquals("right",context.after);assertEquals(108 to 104,context.cursor)}
  @Test fun editorsWithoutSurroundingTextKeepLegacyContextSupport(){ime.input=object:BaseInputConnection(View(ime),true){override fun getSurroundingText(beforeLength:Int,afterLength:Int,flags:Int):android.view.inputmethod.SurroundingText?=null};set("hello world",5);val context=ime.candidateContext();assertEquals("hello",context.before);assertEquals(" world",context.after);assertNull(context.selected)}

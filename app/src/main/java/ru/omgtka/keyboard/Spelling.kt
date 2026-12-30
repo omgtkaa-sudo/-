@@ -13,7 +13,7 @@ data class SpellingTarget(val word:String,val preceding:String,val startFromCurs
   fun at(before:String,after:String):SpellingTarget? {
    val prefix=TextUnits.wordBefore(before)
    if(prefix.isNotEmpty()){
-    val suffix=TextUnits.wordAfter(after)
+    val suffix=TextUnits.wordSuffix(prefix,after)
     return SpellingTarget(prefix+suffix,before.dropLast(prefix.length),-prefix.length,suffix.length)
    }
    val tail=before.takeLastWhile{it.isWhitespace()||it in ".,!?;:…)]}’\"”»"}

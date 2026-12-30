@@ -40,6 +40,8 @@ open class KeyboardService:InputMethodService() {
   return true
  }
  private var sentenceField=false
+ // A name editor needs the next initial, never dictionary replacement of a surname.
+ private var wordCaseField=false
  private enum class ChatCorrections { NONE, TAP, SPACE }
  private var chatCorrections=ChatCorrections.NONE
  private val acceptsCorrections get()=!privateField && (prose || chatCorrections!=ChatCorrections.NONE)
@@ -84,7 +86,7 @@ open class KeyboardService:InputMethodService() {
  private var pipelineToken=0
  private var shiftRevision=0
  val isDecodingGesture get()=gestureBusy
- private data class GestureCommit(val word:String,val tail:String,val after:String)
+ private data class GestureCommit(val inserted:String,val snapshot:CandidateContext,val options:List<String>)
  private var gestureCommit:GestureCommit?=null
  private fun cancelPipeline(){pipelineToken++;gestureBusy=false;inputQueue.clear();gestureCommit=null}
  private fun scheduleDrain(){
@@ -136,13 +138,12 @@ open class KeyboardService:InputMethodService() {
      !acceptsSpaceCorrection || spellingEdit || gestureBusy || voiceActive || !prefs.getBoolean("spellcheck",true))return
   val dictionary=lexicon?:return
   val snapshot=candidateContext()
-  val cursor=snapshot.cursor?:(selectedStart to selectedEnd)
-  if(cursor.second<snapshot.before.length || cursor.first!=cursor.second || !snapshot.selected.isNullOrEmpty())return
+  val cursor=snapshot.confirmedCursor()?:return
   val current=SpellingTarget.at(snapshot.before,snapshot.after)
-  val pending=closedWords.values.filter{it.end!=current?.let{q->cursor.second+q.endFromCursor}}
+  val pending=closedWords.values.filter{it.end!=current?.let{q->cursor+q.endFromCursor}}
   if(pending.isEmpty())return
   val tasks=pending.mapNotNull{item->
-   val target=item.target(snapshot.before,cursor.second)?:return@mapNotNull null
+   val target=item.target(snapshot.before,cursor)?:return@mapNotNull null
    item to target
   }
   if(tasks.isEmpty()){pending.forEach{closedWords.remove(it.end)};return}
@@ -169,15 +170,89 @@ open class KeyboardService:InputMethodService() {
   }
  }
  private var doubleSpaceTime=-1000L;private var correction:Correction?=null;private var lastShiftTime=-1000L
- private data class Correction(val original:CharSequence,val replacement:String,val end:Int,val boundary:String=" ",val suffix:String="",val left:String="",val offerUndo:Boolean=false)
+ private data class Correction(val original:CharSequence,val replacement:String,val end:Int,val boundary:String=" ",val suffix:String="",val left:String="",val offerUndo:Boolean=false,val existingSpace:Boolean=false)
  private data class Rejected(val word:String,val end:Int)
  private var rejected:Rejected?=null
  private var layoutTail:String?=null
- private fun forgetCorrections(){lastSpace=null;typedGap=null;candidateGap=null;movedCursor=null;correction=null;rejected=null;layoutTail=null;lastCandidateRender=null;preparedAdvice=null}
+ private fun forgetCorrections(keepRecent:Boolean=false){
+  if(!keepRecent)rememberCorrection(null)
+  lastSpace=null;typedGap=null;candidateGap=null;movedCursor=null;correction=null;rejected=null;layoutTail=null;lastCandidateRender=null;preparedAdvice=null
+ }
+ // A single, short-lived, in-memory undo target. Never follow a word into a
+ // different editor, a different offset, or a changed surrounding token.
+ private var recentCorrection:Correction?=null
+ private val expireRecent=Runnable{
+  val previous=recentCorrection
+  recentCorrection=null
+  if(previous!=null && lastCandidateRender?.undo===previous && correction!==previous && alive)refreshCandidates()
+ }
+ private fun rememberCorrection(c:Correction?){
+  if(recentCorrection==null && c==null)return
+  handler.removeCallbacks(expireRecent)
+  recentCorrection=c
+  if(c!=null)handler.postDelayed(expireRecent,45000)
+ }
+ // A legacy editor can omit surrounding offsets. Only trust its last reported
+ // position if the available left context goes all the way to that position.
+ private fun CandidateContext.confirmedCursor():Int?{
+  if(!selected.isNullOrEmpty())return null
+  val range=cursor?:return selectedEnd.takeIf{selectedStart==it && it==before.length && it<512}
+  return range.second.takeIf{range.first==it && it>=before.length}
+ }
+ private fun correctionUnderCursor(s:CandidateContext):Correction?{
+  val c=recentCorrection?:return null
+  if(!acceptsSpaceCorrection || !s.selected.isNullOrEmpty() || gestureBusy || voiceActive || c.original is android.text.Spanned &&
+    c.original.getSpans(0,c.original.length,android.text.style.CharacterStyle::class.java).isNotEmpty())return null
+  val position=s.confirmedCursor()?:return null
+  val from=c.end-c.boundary.length-c.replacement.length
+  val at=position-from
+  if(at !in 0..c.replacement.length || !s.before.endsWith(c.left+c.replacement.take(at)))return null
+  if(!s.after.startsWith(c.replacement.drop(at)+c.boundary+c.suffix))return null
+  return c
+ }
+ private fun undoAtCursor(s:CandidateContext):Boolean{
+  val c=correctionUnderCursor(s)?:return false
+  if(s!=lastCandidateRender?.context || lastCandidateRender?.undo!==c)return false
+  val ic=currentInputConnection?:return false
+  val from=c.end-c.boundary.length-c.replacement.length
+  val until=from+c.replacement.length
+  val at=s.confirmedCursor()?:return false
+  // Only restore the exact word. The separator and following words are the editor's.
+  // Never overwrite style changes or links added after the original correction.
+  val left=ic.getTextBeforeCursor(at-from,InputConnection.GET_TEXT_WITH_STYLES)?:return false
+  val right=ic.getTextAfterCursor(until-at,InputConnection.GET_TEXT_WITH_STYLES)?:return false
+  val current=android.text.SpannableStringBuilder().append(left).append(right)
+  if(current.toString()!=c.replacement || current.getSpans(0,current.length,android.text.style.CharacterStyle::class.java)
+      .any{it !is android.text.style.SuggestionSpan})return false
+  if(s!=candidateContext())return false
+  val restored=from+c.original.length
+  ic.beginBatchEdit()
+  try{
+   if(Build.VERSION.SDK_INT>=34){
+    if(!ic.replaceText(from,until,c.original,1,null))return false
+   }else{
+    if(!ic.setSelection(from,until))return false
+    if(!ic.commitText(c.original,1)){ic.setSelection(at,at);return false}
+   }
+   // Let the editor report how much it accepted before moving the cursor.
+   // A forced position could jump into the next word after a length limit.
+   if(c.original.length<=c.replacement.length)ic.setSelection(restored,restored)
+  }finally{ic.endBatchEdit()}
+  if(c.original.length>c.replacement.length && !acceptedExpansion(ic,s,at-from,until-at,c.original,current)){
+   forgetCorrections()
+   doubleSpaceTime=-1000L
+   return false
+  }
+  forgetCorrections()
+  doubleSpaceTime=-1000L
+  rejected=Rejected(c.original.toString(),restored)
+  return true
+ }
  override fun onCreate(){super.onCreate();current=this;
   if(Build.VERSION.SDK_INT>=31)runCatching{val wm=getSystemService(WindowManager::class.java);wm.addCrossWindowBlurEnabledListener(mainExecutor,blurListener);materialWindowManager=wm}
 lang=prefs.getString("language","ru")?:"ru";worker.execute{
    CommonCorrections.table(assets,"ru");CommonCorrections.table(assets,"en")
+   WritingRules.prepare()
    lexicon=LexiconCache.get(this)
    handler.post{if(alive&&::panel.isInitialized)refresh()}
    if(alive)EmojiKeywordsCache.get(this)
@@ -206,29 +281,33 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   // Standard Android numeric editors accept ASCII period unless an editor requests a locale.
   inputLayout=InputLayout.from(type,locale?.let{java.text.DecimalFormatSymbols.getInstance(it).decimalSeparator.toString()}?:".")
   lang=if((info?.imeOptions?:0) and EditorInfo.IME_FLAG_FORCE_ASCII!=0)"en" else prefs.getString("language","ru")?:"ru"
-  privateField=(cls==InputType.TYPE_CLASS_TEXT && variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) || (cls==InputType.TYPE_CLASS_NUMBER && variation==InputType.TYPE_NUMBER_VARIATION_PASSWORD) || ((info?.imeOptions?:0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING!=0)
+  privateField=(cls==InputType.TYPE_CLASS_TEXT && variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) || (cls==InputType.TYPE_CLASS_NUMBER && variation==InputType.TYPE_NUMBER_VARIATION_PASSWORD) || ((info?.imeOptions?:0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING!=0) || LiteralFields.isCode(info?.fieldName,info?.hintText)
   val normalText=cls==InputType.TYPE_CLASS_TEXT && variation !in listOf(
     InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
     InputType.TYPE_TEXT_VARIATION_URI,InputType.TYPE_TEXT_VARIATION_PERSON_NAME,InputType.TYPE_TEXT_VARIATION_FILTER
   ) && !privateField
-  prose=normalText && type and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS==0
-  // Instagram Direct asks for AUTO_CORRECT and NO_SUGGESTIONS together.
-  // Only enable Space in an ordinary chat field. Do not opt another editor
-  // into automatic edits, gesture learning or next-word prediction.
+  prose=normalText && type and (InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_FLAG_AUTO_COMPLETE)==0
+  // The field's capabilities, never the owner's identity, decide how to type.
+  // Some message editors request AUTO_CORRECT and NO_SUGGESTIONS together.
+  // Accept Space in free text, without enabling prediction or gesture learning.
   val chat=normalText && !prose &&
     variation in listOf(InputType.TYPE_TEXT_VARIATION_NORMAL,InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE,
       InputType.TYPE_TEXT_VARIATION_LONG_MESSAGE,InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT) &&
-    type and InputType.TYPE_TEXT_FLAG_MULTI_LINE!=0 && type and InputType.TYPE_TEXT_FLAG_AUTO_CORRECT!=0
+    type and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS!=0 &&
+    (type and InputType.TYPE_TEXT_FLAG_MULTI_LINE!=0 ||
+      variation==InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE || variation==InputType.TYPE_TEXT_VARIATION_LONG_MESSAGE) &&
+    type and InputType.TYPE_TEXT_FLAG_AUTO_CORRECT!=0
   val flags=info?.imeOptions?:0
   chatCorrections=when {
    !chat -> ChatCorrections.NONE
-   info?.packageName=="com.instagram.android" &&
-      flags and EditorInfo.IME_MASK_ACTION!=EditorInfo.IME_ACTION_SEARCH &&
+   flags and EditorInfo.IME_MASK_ACTION!=EditorInfo.IME_ACTION_SEARCH &&
       flags and EditorInfo.IME_FLAG_FORCE_ASCII==0 &&
       type and InputType.TYPE_TEXT_FLAG_AUTO_COMPLETE==0 -> ChatCorrections.SPACE
    else -> ChatCorrections.TAP
   }
-  sentenceField=normalText && (prose || type and (InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE)!=0)
+  sentenceField=normalText && (acceptsCorrections || type and (InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE)!=0)
+  wordCaseField=cls==InputType.TYPE_CLASS_TEXT && !privateField && type and InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS==0 &&
+    (variation==InputType.TYPE_TEXT_VARIATION_PERSON_NAME || normalText && type and InputType.TYPE_TEXT_FLAG_CAP_WORDS!=0)
   manualCase=false;pendingCaseSync=false
   if(cls==InputType.TYPE_CLASS_NUMBER||cls==InputType.TYPE_CLASS_PHONE||cls==InputType.TYPE_CLASS_DATETIME)layer=1
   shift=0
@@ -275,12 +354,18 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val ic=currentInputConnection
   if(Build.VERSION.SDK_INT>=31){
    val surrounding=ic?.getSurroundingText(512,512,0)
-   if(surrounding!=null&&surrounding.offset>=0){
+   if(surrounding!=null){
     val text=surrounding.text;val start=minOf(surrounding.selectionStart,surrounding.selectionEnd);val end=maxOf(surrounding.selectionStart,surrounding.selectionEnd)
-    if(start>=0&&end<=text.length)return CandidateContext(session,lang,text.subSequence(0,start).toString(),text.subSequence(end,text.length).toString(),if(start==end)null else text.subSequence(start,end).toString(),(surrounding.offset+surrounding.selectionStart) to (surrounding.offset+surrounding.selectionEnd))
+    if(start>=0 && end<=text.length){
+     val range=if(surrounding.offset>=0)(surrounding.offset+surrounding.selectionStart) to (surrounding.offset+surrounding.selectionEnd) else null
+     return CandidateContext(session,lang,text.subSequence(0,start).toString(),text.subSequence(end,text.length).toString(),
+       if(start==end)null else text.subSequence(start,end).toString(),range)
+    }
    }
   }
-  return CandidateContext(session,lang,before(512),after(512),ic?.getSelectedText(0)?.toString(),selectionStamp())
+  // An older editor may not implement getSurroundingText. Do not retry
+  // the same unsupported operation just to ask for a cursor offset.
+  return CandidateContext(session,lang,before(512),after(512),ic?.getSelectedText(0)?.toString(),null)
  }
  fun after(n:Int=32)=currentInputConnection?.getTextAfterCursor(n,0)?.toString().orEmpty()
  fun dismissFromSwipe(){cancelPipeline();cancelVoice();suggestionTicket++;if(::panel.isInitialized){panel.cancelGesture();panel.resetDismissGesture()};requestHideSelf(0)}
@@ -336,7 +421,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
      if(updateShift)autoShift()
     }else{
      commitWordBoundary("\n")
-     if(sentenceField)layer=0
+     if(sentenceField || wordCaseField)layer=0
      if(updateShift)autoShift("\n")
     }
     refresh();return}
@@ -352,7 +437,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
    return
   }
   val gesture=gestureCommit
-  if(gesture!=null&&value.firstOrNull()?.isLetterOrDigit()==true&&before(512)==gesture.tail&&after(512)==gesture.after)ic.commitText(" ",1)
+  val separate=gesture!=null && !gesture.inserted.endsWith(' ') && value.firstOrNull()?.isLetterOrDigit()==true && gesture.snapshot==candidateContext()
   gestureCommit=null
   candidateGap=null
   movedCursor=null
@@ -360,8 +445,11 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   rejected=null
   val letter=value.singleOrNull()?.isLetter()==true
   val typed=if(updateShift && shift>0 && letter)value.uppercase() else value
-  if((letterAfterSpaces(precedingGap,typed,contactTime,ic) || ic.commitText(typed,1)) && updateShift && shift!=2){
-   if(value.length==1 && value[0] in "«»“”„‘’\"'()[]{}")autoShift()
+  if((letterAfterSpaces(precedingGap,typed,contactTime,ic) || ic.commitText(if(separate)" "+typed else typed,1)) && updateShift && shift!=2){
+   if(wordCaseField && value.length==1 && value[0] in "-‐‑'’"){
+    layer=0
+    autoShift(value)
+   }else if(value.length==1 && value[0] in "«»“”„‘’\"'()[]{}")autoShift()
    else { shift=0;manualCase=false }
   }
   panel.updateKeys()
@@ -370,7 +458,18 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  private fun autoShift(context:String?=null) {
   manualCase=false
   if(shift==2)return
-  shift=if(sentenceField && prefs.getBoolean("caps",true) && TextUnits.sentenceStart(context?:before()))1 else 0
+  val capital=when{
+   (!sentenceField && !wordCaseField) || !prefs.getBoolean("caps",true)->false
+   wordCaseField->{
+    // One character is enough. An unavailable context in a nonempty field
+    // must not turn every character into a capital.
+    val prior=context?:currentInputConnection?.getTextBeforeCursor(1,0)
+    val last=prior?.lastOrNull()
+    if(last==null)selectedStart==0 else last.isWhitespace() || last in "-‐‑'’«“\"([{"
+   }
+   else->TextUnits.sentenceStart(context?:before())
+  }
+  shift=if(capital)1 else 0
  }
  private fun CandidateContext.end():Int? {
   if(!selected.isNullOrEmpty())return null
@@ -382,6 +481,9 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   return maxOf(range.second,before.length)
  }
  private fun CandidateContext.canComplete()=SpellingPolicy.endsToken(after)
+ // A clipped window starting in the middle of a token is not a word boundary.
+ private fun CandidateContext.knowsStart(length:Int):Boolean =
+  length<before.length || length==before.length && (cursor?.second?:selectedEnd)<=before.length
  private fun Correction.matches(s:CandidateContext):Boolean =
   s.end()==end && s.before.endsWith(left+replacement+boundary) && s.after.take(24)==suffix
 
@@ -389,17 +491,35 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val c=correction?:return false
   val ic=currentInputConnection?:return false
   if(!acceptsCorrections || !c.matches(snapshot))return false
+  val tail=ic.getTextBeforeCursor(c.replacement.length+c.boundary.length,InputConnection.GET_TEXT_WITH_STYLES)?:return false
+  if(!tail.endsWith(c.replacement+c.boundary) || tail.hasProtectedStyle())return false
   val restored=android.text.SpannableStringBuilder(c.original)
-  if(keepBoundary)restored.append(c.boundary)
-  if(!replaceTail(ic,c.replacement+c.boundary,restored))return false
+  if(keepBoundary)restored.append(c.boundary) else if(c.existingSpace)restored.append(' ')
+  val replaced=c.replacement+c.boundary
+  if(!replaceTail(ic,replaced,restored))return false
+  if(restored.length>replaced.length){
+   val previous=tail.subSequence(tail.length-replaced.length,tail.length)
+   if(!acceptedExpansion(ic,snapshot,replaced.length,0,restored,previous)){
+    // This Delete has already attempted an undo. Never fall through to deleting
+    // another character, even if the editor refused the longer spelling.
+    forgetCorrections()
+    doubleSpaceTime=-1000L
+    return true
+   }
+  }
+  rememberCorrection(null)
   correction=null
   layoutTail=null
-  rejected=if(keepBoundary)null else Rejected(c.original.toString(),c.end-c.replacement.length-c.boundary.length+c.original.length)
+  lastSpace=null;typedGap=null
+  candidateGap=if(keepBoundary && c.boundary==" ")CandidateGap(c.end-c.replacement.length+c.original.length,
+    (snapshot.before.dropLast(c.replacement.length+1)+c.original+" ").takeLast(48),snapshot.after.take(24))else null
+  rejected=if(keepBoundary || c.existingSpace)null else Rejected(c.original.toString(),c.end-c.replacement.length-c.boundary.length+c.original.length)
   doubleSpaceTime=-1000L
   return true
  }
  fun restoreOriginal(){
-  if(undoCorrection(candidateContext(),true)){inputRevision++;autoShift()}
+  val snapshot=candidateContext()
+  if(undoCorrection(snapshot,true) || undoAtCursor(snapshot)){inputRevision++;autoShift()}
   refresh()
  }
  fun delete(updateShift:Boolean=true){
@@ -410,8 +530,9 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   gestureCommit=null
   layoutTail=null
   rejected=null
-  if(gesture!=null&&ic.getSelectedText(0).isNullOrEmpty()&&before(512)==gesture.tail&&after(512)==gesture.after){
-   ic.deleteSurroundingText(gesture.word.length,0);correction=null;if(updateShift)autoShift();refresh();return
+  if(gesture!=null && gesture.snapshot==candidateContext() && gesture.snapshot.selected.isNullOrEmpty() &&
+     gesture.snapshot.before.endsWith(gesture.inserted)){
+   ic.deleteSurroundingText(gesture.inserted.length,0);correction=null;if(updateShift)autoShift();refresh();return
   }
   val snapshot=if(correction!=null)candidateContext()else null
   if(snapshot==null || !undoCorrection(snapshot,false)){
@@ -447,9 +568,10 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
    }else if(prefs.getBoolean("period",true) && now-doubleSpaceTime in 0L until 350L && lastSpace?.matches(s)==true &&
       s.before.endsWith(" ") && s.before.getOrNull(s.before.lastIndex-1)?.isLetterOrDigit()==true){
     val previous=correction?.takeIf{it.matches(s)}
-    if(replaceTail(ic," ",". ")){
+    if(replaceTail(ic," ",". ") && acceptedExpansion(ic,s,1,0,". "," ")){
      prefix=". "
      correction=previous?.copy(end=previous.end+1,boundary=". ")
+     if(previous!=null && previous===recentCorrection)rememberCorrection(correction)
     }
     rejected=null;layoutTail=null;doubleSpaceTime=-1000L;lastSpace=null
    }else{
@@ -495,16 +617,79 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   }finally{ic.endBatchEdit()}
  }
 
+ // Android may accept commitText while a length filter silently truncates
+ // the replacement. Only verify edits that could grow a word. Never roll back
+ // anything except an exact prefix at the same offset between both anchors.
+ private fun acceptedExpansion(ic:InputConnection,s:CandidateContext,prefixLength:Int,rightLength:Int,
+                               fresh:CharSequence,restore:CharSequence,now:CandidateContext=candidateContext()):Boolean{
+  if(now.session!=s.session || now.language!=s.language || !now.selected.isNullOrEmpty() ||
+     s.session!=session || ic!==currentInputConnection)return false
+  if(now.after.take(24)!=s.after.drop(rightLength).take(24))return false
+  val added=when{
+   s.cursor!=null && now.cursor!=null->{
+    val base=minOf(s.cursor.first,s.cursor.second)-prefixLength
+    if(base<0)return false
+    now.cursor.second-base
+   }
+   s.before.length<512 && now.before.length<512->now.before.length-(s.before.length-prefixLength)
+   else->{
+    // A legacy editor can return two full, sliding windows and no offsets.
+    // Only accept a unique shift of the original text. Repeated tails cannot
+    // distinguish a rejected insertion from a successful identical word.
+    val left=s.before.dropLast(prefixLength)
+    if(left.length<24 || now.before.length!=512 || fresh.length>128)return false
+    var match=-1
+    for(size in 0..fresh.length){
+     val kept=now.before.length-size
+     if(kept>left.length || !now.before.regionMatches(0,left,left.length-kept,kept) ||
+        !now.before.endsWith(fresh.subSequence(0,size)))continue
+     if(match>=0)return false
+     match=size
+    }
+    match
+   }
+  }
+  if(added !in 0..fresh.length || added>now.before.length)return false
+  val fragment=fresh.subSequence(0,added)
+  val anchor=s.before.dropLast(prefixLength).takeLast(24)
+  if(!now.before.endsWith(anchor+fragment))return false
+  if(added==fresh.length)return true
+  if(added==0){if(restore.isNotEmpty())ic.commitText(restore,1)}
+  else replaceTail(ic,fragment,restore)
+  return false
+ }
+
+ private fun CharSequence.hasProtectedStyle():Boolean = this is android.text.Spanned &&
+  getSpans(0,length,android.text.style.CharacterStyle::class.java).any{
+   it is android.text.style.ClickableSpan || it is android.text.style.ReplacementSpan ||
+     getSpanFlags(it) and android.text.Spanned.SPAN_COMPOSING!=0
+  }
+
  /** Keep normal character formatting. Never duplicate suggestion, composing or clickable spans. */
- private fun formattedWord(ic:InputConnection,word:String,replacement:String,boundary:String,existingGap:Boolean=false):Pair<CharSequence,CharSequence>? {
+ private fun formattedWord(ic:InputConnection,word:String,replacement:String,boundary:String,existingGap:Boolean=false,
+                           suffixLength:Int=0):Pair<CharSequence,CharSequence>? {
   val src=if(existingGap){
    val tail=ic.getTextBeforeCursor(word.length+1,InputConnection.GET_TEXT_WITH_STYLES)?:return null
    if(!tail.endsWith(word+" "))return null
    if(tail is android.text.Spanned && tail.getSpans(tail.length-1,tail.length,android.text.style.CharacterStyle::class.java)
        .any{it !is android.text.style.SuggestionSpan})return null
    tail.subSequence(0,tail.length-1)
-  }else ic.getTextBeforeCursor(word.length,InputConnection.GET_TEXT_WITH_STYLES)?:word
-  if(!src.endsWith(word))return null
+  }else if(suffixLength>0){
+   val left=ic.getTextBeforeCursor(word.length-suffixLength,InputConnection.GET_TEXT_WITH_STYLES)?:return null
+   val right=ic.getTextAfterCursor(suffixLength,InputConnection.GET_TEXT_WITH_STYLES)?:return null
+   if(left.hasProtectedStyle() || right.hasProtectedStyle() || !right.contentEquals(word.takeLast(suffixLength)))return null
+   val both=android.text.SpannableStringBuilder(left).append(right)
+   // A CharacterStyle that spans the cursor is returned twice. Reunite the
+   // two halves before transferring normal formatting to the replacement.
+   if(left is android.text.Spanned && right is android.text.Spanned){
+    for(span in left.getSpans(0,left.length,android.text.style.CharacterStyle::class.java)){
+     if(left.getSpanEnd(span)==left.length && right.getSpanStart(span)==0)
+      both.setSpan(span,left.getSpanStart(span),left.length+right.getSpanEnd(span),left.getSpanFlags(span))
+    }
+   }
+   both
+  }else ic.getTextBeforeCursor(word.length,InputConnection.GET_TEXT_WITH_STYLES)?:return null
+  if(!src.endsWith(word) || src.hasProtectedStyle())return null
   if(src !is android.text.Spanned)return word to replacement+boundary
   val original=android.text.SpannableString(word)
   val result=android.text.SpannableString(replacement+boundary)
@@ -536,15 +721,22 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   }
   return dict?.advice(word,language,before,options.level,options.layout)?:CommonCorrections.lookup(assets,word,language,before,options.level)
  }
- private fun rejectedAt(word:String,at:Int?)=rejected?.let { it.word==word && it.end==at }==true
+ private fun rejectedAt(before:String,at:Int?)=rejected?.let { it.end==at && before.endsWith(it.word) }==true
  private fun CandidateContext.editingEarlierWord()=movedCursor!=null && movedCursor==end() && after.isNotEmpty()
+
+ private fun writingEdit(snapshot:CandidateContext,options:TypingSettings,manual:Map<String,String>):WritingRules.Edit? {
+  if(!acceptsSpaceCorrection || !snapshot.canComplete() || snapshot.editingEarlierWord() ||
+     rejectedAt(snapshot.before,snapshot.end()))return null
+  return WritingRules.edit(snapshot.before,snapshot.language,options.personal,manual.keys)
+   ?.takeIf{snapshot.knowsStart(it.original.length)}
+ }
 
  private fun commitWordBoundary(boundary:String,snapshot:CandidateContext?=null){
   val ic=currentInputConnection?:return
   val s=if(acceptsSpaceCorrection || acceptsCorrections && candidateGap!=null)snapshot?:candidateContext() else null
   val end=s?.end()
   val word=s?.let{TextUnits.wordBefore(it.before)}.orEmpty()
-  val skip=rejectedAt(word,end) || s?.editingEarlierWord()==true
+  val skip=s!=null && (rejectedAt(s.before,end) || s.editingEarlierWord())
   movedCursor=null
   val joined=typedGap?.takeIf{boundary.length==1 && boundary[0] in ".,!?;:…" && s!=null && smartSpacing() && it.matches(s)}
   val gap=candidateGap
@@ -553,34 +745,56 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   candidateGap=null
   val tail=layoutTail
   correction=null;rejected=null;layoutTail=null
-  if(boundary!=" " && s!=null && (joined!=null || gap?.matches(s)==true) && replaceTail(ic,if(joined?.size==2)"  " else " ",boundary)){
-   if(boundary!="\n")correction=previous?.copy(boundary=boundary)
+  if(boundary!=" " && s!=null && (joined!=null || gap?.matches(s)==true)){
+   val space=if(joined?.size==2)"  " else " "
+   // A predicted space can also be the only separator before an existing word.
+   val keepGap=boundary!="\n" && s.after.firstOrNull()?.isLetterOrDigit()==true
+   val replacement=if(keepGap)boundary+" " else boundary
+   if(!replaceTail(ic,space,replacement))return
+   if(replacement.length>space.length && !acceptedExpansion(ic,s,space.length,0,replacement,space))return
+   if(boundary!="\n")correction=previous?.copy(end=previous.end+replacement.length-1,boundary=replacement)
+   if(keepGap && end!=null)candidateGap=CandidateGap(end+replacement.length-space.length,
+      (s.before.dropLast(space.length)+replacement).takeLast(48),s.after.take(24))
+   if(previous!=null && previous===recentCorrection)rememberCorrection(correction)
    return
   }
-  if(!acceptsSpaceCorrection || (!prose && boundary!=" ") || s==null || end==null || word.isEmpty() || word.length>end || !s.canComplete() || skip) {
+  if(!acceptsSpaceCorrection || (!prose && boundary!=" ") || s==null || end==null || word.isEmpty() || word.length>end || !s.knowsStart(word.length) || !s.canComplete() || skip) {
    ic.commitText(boundary,1)
    return
   }
-  val preceding=s.before.dropLast(word.length)
   val options=typingSettings()
-  val manual=replacements()[word]?.takeIf{(prose || options.enabled) && it.isNotBlank() && CorrectionPolicy.plainToken(s.before)}
+  val shortcuts=replacements()
+  val manual=shortcuts[word]?.takeIf{(prose || options.enabled) && it.isNotBlank() && CorrectionPolicy.plainToken(s.before)}
+  val edit=if(manual==null && options.enabled)writingEdit(s,options,shortcuts)else null
+  val original=edit?.original?:word
+  val preceding=s.before.dropLast(original.length)
   val cached=lastCandidateRender?.takeIf{it.context==s && it.dictionary===lexicon && it.settings==options && it.layoutTail==tail}?.let{preparedAdvice}
-  val advice=if(manual==null && options.enabled)cached?:t9Advice(lexicon,word,s.language,preceding,options,tail)else null
-  val replacement=manual?:advice?.automatic
-  if(replacement.isNullOrEmpty() || replacement==word){
-   if(ic.commitText(boundary,1) && manual==null &&
+  val advice=if(edit==null && manual==null && options.enabled)cached?:t9Advice(lexicon,word,s.language,preceding,options,tail)else null
+  val replacement=manual?:edit?.takeIf{it.automatic}?.replacement?:advice?.automatic
+  if(replacement.isNullOrEmpty() || replacement==original){
+   if(ic.commitText(boundary,1) && manual==null && edit==null &&
        (advice?.recognized!=true || word.length>=10) &&
        ContextLanguageModel.normalize(word) !in options.personal)rememberWord(word,preceding,end,s.language)
    return
   }
-  val styled=formattedWord(ic,word,replacement,boundary)
+  val styled=formattedWord(ic,original,replacement,boundary)
   if(styled==null || !replaceTail(ic,styled.first,styled.second)){
    ic.commitText(boundary,1)
    return
   }
-  val newEnd=end-word.length+replacement.length+boundary.length
+  if(styled.second.length>original.length && !acceptedExpansion(ic,s,original.length,0,styled.second,
+       android.text.SpannableStringBuilder(styled.first).append(boundary)))return
+  val newEnd=end-original.length+replacement.length+boundary.length
   if(advice?.changedLayout==true && boundary==" ")layoutTail=(preceding+replacement+boundary).takeLast(48)
   correction=Correction(styled.first,replacement,newEnd,boundary,s.after.take(24),preceding.takeLast(24),manual==null)
+  if(manual==null){
+   rememberCorrection(correction)
+   // Inform editors that provide their own brief highlight. The replacement is
+   // already committed, so unsupported notifications never retry the text edit.
+   if(s.confirmedCursor()==end)try{
+    ic.commitCorrection(CorrectionInfo(end-original.length,original,replacement))
+   }catch(_:RuntimeException){}catch(_:AbstractMethodError){}
+  }else rememberCorrection(null)
  }
  // Read on the IME thread. Workers retain an immutable snapshot, never the
  // mutable JSON object. A settings edit invalidates even a prepared suggestion.
@@ -602,7 +816,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  internal fun pickCompleted(snapshot:CandidateContext,word:String,value:String){
   if(!acceptsCorrections || voiceActive || gestureBusy || inputQueue.isNotEmpty() ||
      value.isBlank() || word.isBlank() || snapshot!=candidateContext() ||
-     !snapshot.before.endsWith(word+" ") || !snapshot.canComplete() ||
+     !snapshot.before.endsWith(word+" ") || !snapshot.knowsStart(word.length+1) || !snapshot.canComplete() ||
      SpellingTarget.at(snapshot.before,snapshot.after)?.word!=word)return
   val end=snapshot.end()?:return
   if(value==word){
@@ -612,6 +826,8 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val ic=currentInputConnection?:return
   val styled=formattedWord(ic,word,value," ",existingGap=true)?:return
   if(snapshot!=candidateContext() || !replaceTail(ic,word+" ",styled.second))return
+  if(value.length>word.length && !acceptedExpansion(ic,snapshot,word.length+1,0,styled.second,
+      android.text.SpannableStringBuilder(styled.first).append(' '))){refresh();return}
   inputRevision++
   lastSpelling=null
   recentMarks.remove(end-word.length-1)
@@ -630,17 +846,40 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val ic=currentInputConnection?:return
   val snapshot=candidateContext()
   val end=snapshot.end()?:return
+  val gesture=gestureCommit?.takeIf{it.snapshot==snapshot && it.inserted.endsWith(' ')}
+  if(gesture!=null){
+   // In the middle of a draft, the swipe inserted its own trailing gap.
+   // Only the swipe belongs to us, never any of the word on the right.
+   if(value !in gesture.options || !snapshot.before.endsWith(gesture.inserted))return
+   val fresh=(if(gesture.inserted.startsWith(' '))" " else "")+value+" "
+   if(fresh==gesture.inserted)return
+   cancelPipeline();inputRevision++
+   if(replaceTail(ic,gesture.inserted,fresh)){
+    val now=candidateContext()
+    if(acceptedExpansion(ic,snapshot,gesture.inserted.length,0,fresh,gesture.inserted,now)){
+     gestureCommit=gesture.copy(inserted=fresh,snapshot=now)
+     candidateGap=CandidateGap(end+fresh.length-gesture.inserted.length,now.before.takeLast(48),now.after.take(24))
+    }
+   }
+   refresh();return
+  }
   cancelPipeline();inputRevision++
-  val previous=snapshot.before;val prefix=TextUnits.wordBefore(previous)
+  val previous=snapshot.before;val rawPrefix=TextUnits.wordBefore(previous)
   val following=snapshot.after
-  val suffix=if(prefix.isEmpty())TextUnits.wordAfter(following)else TextUnits.wordAfter(prefix+following).drop(prefix.length)
+  // A next-word button must never erase the following word in an existing draft.
+  if(!snapshot.knowsStart(rawPrefix.length) || rawPrefix.isEmpty() && !snapshot.canComplete())return
+  val edit=if(rawPrefix.isEmpty())null else writingEdit(snapshot,typingSettings(),replacements())
+     ?.takeIf{value==it.replacement || value==it.original}
+  val prefix=edit?.original?:rawPrefix
+  val suffix=if(edit!=null || prefix.isEmpty())"" else TextUnits.wordSuffix(prefix,following)
+  if(edit==null && (!CorrectionPolicy.plainToken(previous+suffix) || !SpellingPolicy.endsToken(following.drop(suffix.length))))return
   val leading=if(prefix.isEmpty()&&TextUnits.completionNeedsGap(previous))" "else ""
   val next=following.drop(suffix.length).firstOrNull()
   val consumeSpace=if(next==' ')1 else 0
   val gap=if(next==null||next==' '||(!next.isWhitespace()&&next !in ".!,?:;)]}…'’\"”»"))" "else ""
   val original=prefix+suffix
   val chosen=if(original.contains('’'))value.replace('\'','’')else value
-  val styled=if(original.isNotEmpty()&&suffix.isEmpty())formattedWord(ic,original,chosen,gap)?:return else null
+  val styled=if(original.isNotEmpty())formattedWord(ic,original,chosen,gap,suffixLength=suffix.length)?:return else null
   val old=styled?.first?:original
   val fresh=styled?.second?:leading+chosen+gap
   correction=null;rejected=null;layoutTail=null
@@ -656,18 +895,23 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
     if((prefix.isNotEmpty()||suffix.isNotEmpty()||consumeSpace>0) &&
         !ic.deleteSurroundingText(prefix.length,suffix.length+consumeSpace))return
     if(!ic.commitText(fresh,1)) {
-     ic.commitText(original+if(consumeSpace==1)" "else "",1)
+     ic.commitText(android.text.SpannableStringBuilder(old).append(if(consumeSpace==1)" "else ""),1)
      return
     }
    }finally{ic.endBatchEdit()}
   }
-  if(gap==" " && consumeSpace==0){
+  if(fresh.length>original.length+consumeSpace && !acceptedExpansion(ic,snapshot,prefix.length,
+      suffix.length+consumeSpace,fresh,android.text.SpannableStringBuilder(old).append(if(consumeSpace==1)" "else ""))){
+   refresh();return
+  }
+  if(gap==" "){
    val left=(previous.dropLast(prefix.length)+leading+chosen+gap).takeLast(48)
-   candidateGap=CandidateGap(end-prefix.length+leading.length+chosen.length+1,left,following.drop(suffix.length).take(24))
+   candidateGap=CandidateGap(end-prefix.length+leading.length+chosen.length+1,left,following.drop(suffix.length+consumeSpace).take(24))
   }
   if(original.isNotEmpty()&&original!=chosen&&gap==" " && leading.isEmpty()){
    correction=Correction(old,chosen,end-prefix.length+chosen.length+1,
-    suffix=following.drop(suffix.length+consumeSpace).take(24),left=previous.dropLast(prefix.length).takeLast(24))
+    suffix=following.drop(suffix.length+consumeSpace).take(24),left=previous.dropLast(prefix.length).takeLast(24),
+    offerUndo=edit!=null,existingSpace=consumeSpace==1)
   }
   autoShift();refresh()
  }
@@ -702,7 +946,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  private fun collectCandidates(ticket:Int,generation:Int){
   if(!alive||ticket!=suggestionTicket||generation!=session||!::panel.isInitialized || gestureBusy)return
   val current=if(acceptsCorrections)candidateContext()else null
-  if(pendingCaseSync && sentenceField && !manualCase && !privateField &&
+  if(pendingCaseSync && (sentenceField || wordCaseField) && !manualCase && !privateField &&
       selectedStart==selectedEnd && inputQueue.isEmpty() && !drainScheduled){
    // A paste, app-side edit, or cursor move can change the next letter's case.
    // Reuse the live surrounding text, never the offset of a delayed callback.
@@ -712,6 +956,12 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   }
   pendingCaseSync=false
   val snapshot=current?:run{panel.setCandidates(emptyList());return}
+  gestureCommit?.let{
+   if(it.snapshot==snapshot && it.inserted.endsWith(' ')){
+    panel.setCandidates(it.options,snapshot=snapshot)
+    return
+   }
+  }
   val context=snapshot.before
   val prefix=TextUnits.wordBefore(context)
   val showSuggestions=prefs.getBoolean("suggestions",true)
@@ -720,19 +970,29 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   val checkSpelling=prefs.getBoolean("spellcheck",true)
   val options=typingSettings()
   val tail=layoutTail
-  val undo=correction?.takeIf{it.offerUndo && it.matches(snapshot)}
+  val revisit=if(showSuggestions)correctionUnderCursor(snapshot)else null
+  val undo=revisit?:correction?.takeIf{it.offerUndo && it.matches(snapshot)}
   val renderKey=CandidateRenderKey(snapshot,showSuggestions,checkSpelling,prefs.getString("replacements","{}")?:"{}",lexicon,panel.candidateLayoutRevision,options,rejected,undo,tail)
   if(renderKey==lastCandidateRender)return
   preparedAdvice=null
-  if(snapshot.end()==null){
+  if(snapshot.end()==null || !snapshot.knowsStart(prefix.length)){
    panel.setCandidates(emptyList(),snapshot=snapshot)
    lastCandidateRender=renderKey
    return
   }
   val dictionary=lexicon
   val manual=replacements()
+  if(revisit!=null){
+   panel.setCandidates(listOf(revisit.original.toString()),false,snapshot=snapshot,undoFirst=true)
+   lastCandidateRender=renderKey
+   return
+  }
   if(prefix.isEmpty()){
-   val next=if(predict)dictionary?.nextWords(context,lang)?:NextWords.predict(context,lang)else emptyList()
+   val next=if(predict && snapshot.canComplete() && CorrectionPolicy.plainToken(context)){
+    (dictionary?.nextWords(context,lang)?:NextWords.predict(context,lang)).map{
+     WritingRules.completion(it,lang,context,options.personal)
+    }.distinct()
+   }else emptyList()
    val original=if(predict || !prose)undo?.original?.toString() else null
    val row=if(original==null)next else listOf(original)+next.filter{it!=original}.take(2)
    val target=SpellingTarget.at(snapshot.before,snapshot.after)
@@ -759,13 +1019,29 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
    } else lastCandidateRender=renderKey
    return
   }
-  val suffix=TextUnits.wordAfter(snapshot.after)
+  val suffix=TextUnits.wordSuffix(prefix,snapshot.after)
   val word=prefix+suffix
   val preceding=context.dropLast(prefix.length)
   val language=lang
   val dict=dictionary
+  val edit=if(suffix.isEmpty())writingEdit(snapshot,options,manual)else null
+  if(edit!=null){
+   val automatic=edit.replacement.takeIf{edit.automatic && options.enabled}
+   val row=if(showCorrection)listOf(edit.original,edit.replacement)else emptyList()
+   panel.setCandidates(row,snapshot=snapshot,automatic=automatic,
+    canSave=edit.original==word && PersonalWords.allowed(word))
+   lastCandidateRender=renderKey
+   scheduleSpelling(snapshot,SpellingResult.NONE)
+   return
+  }
+  if(!CorrectionPolicy.plainToken(context+suffix) || !SpellingPolicy.endsToken(snapshot.after.drop(suffix.length))){
+   panel.setCandidates(emptyList(),snapshot=snapshot)
+   lastCandidateRender=renderKey
+   scheduleSpelling(snapshot,SpellingResult.NONE)
+   return
+  }
   val canRewrite=acceptsSpaceCorrection && (prose || options.enabled) && suffix.isEmpty() && snapshot.canComplete() && !snapshot.editingEarlierWord() &&
-      CorrectionPolicy.plainToken(context) && !rejectedAt(word,snapshot.end())
+      !rejectedAt(context,snapshot.end())
   if(dict==null){
    val quick=t9Advice(null,word,language,preceding,options,tail)
    val automatic=if(canRewrite)manual[word]?.takeIf{it.isNotBlank()}?:quick.automatic?.takeIf{options.enabled}else null
@@ -779,7 +1055,10 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
    val spelling=if(checkSpelling)dict.spellingResult(word,language,preceding,manual.keys+options.personal,advice,
     snapshot.after.drop(suffix.length))else SpellingResult.NONE
    val automatic=if(canRewrite)manual[word]?.takeIf{it.isNotBlank()}?:advice.automatic?.takeIf{options.enabled}else null
-   val words=if(spelling.misspelled)spelling.alternatives else if(predict)dict.suggestionsFor(word,language,manual.keys,preceding,advice)else emptyList()
+   val words=if(spelling.misspelled)spelling.alternatives else if(predict)
+     dict.suggestionsFor(word,language,manual.keys,preceding,advice).map{
+      if(it in manual || it==automatic)it else WritingRules.completion(it,language,preceding,options.personal)
+     }else emptyList()
    val emoji=if(predict&&!spelling.misspelled&&automatic==null && CorrectionPolicy.plainToken(context))EmojiKeywordsCache.get(this).suggest(word)?.let{icon->prefs.getString("tone_$icon",icon)}else null
    val alternatives=(listOfNotNull(automatic)+words).filter{it!=word}.distinct()
    val result=if(!predict && spelling.alternatives.isEmpty() && !(showCorrection && automatic!=null))emptyList()
@@ -811,10 +1090,10 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
  private fun styleWord(snapshot:CandidateContext,target:SpellingTarget,review:SpellingResult,language:String) {
   if(!alive || !acceptsCorrections || spellingEdit || gestureBusy || voiceActive ||
      !snapshot.selected.isNullOrEmpty() || snapshot.session!=session || snapshot.language!=lang)return
-  val cursor=snapshot.cursor?:(selectedStart to selectedEnd)
-  if(cursor.first<snapshot.before.length || cursor.first!=cursor.second)return
-  val start=cursor.second+target.startFromCursor
-  val end=cursor.second+target.endFromCursor
+  val cursor=snapshot.confirmedCursor()?:return
+  if(!snapshot.knowsStart(-target.startFromCursor))return
+  val start=cursor+target.startFromCursor
+  val end=cursor+target.endFromCursor
   val word=target.word
   if(start<0 || end-start!=word.length || word.length !in 1..32)return
   val result=if(prefs.getBoolean("spellcheck",true))review else SpellingResult.NONE
@@ -857,7 +1136,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
    styled.setSpan(android.text.style.SuggestionSpan(this,Locale(language),result.alternatives.toTypedArray(),flags,null),
      0,word.length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
   }
-  if(snapshot!=candidateContext())return
+  if(snapshot!=candidateContext() || snapshot.confirmedCursor()!=cursor || ic!==currentInputConnection)return
   spellingEdit=true
   try{
    ic.beginBatchEdit()
@@ -873,7 +1152,7 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
     ic.finishComposingText()
     sent
    }else false
-   ic.setSelection(cursor.second,cursor.second)
+   ic.setSelection(cursor,cursor)
    if(restored){
     if(result.misspelled){
      recentMarks[start]=word to result
@@ -888,14 +1167,9 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
   if(shift==1){shift=0;panel.updateKeys()}
   if(gestureBusy||drainScheduled||inputQueue.isNotEmpty())enqueue(action)else startGesture(action)
  }
- private fun selectionStamp():Pair<Int,Int>? {
-  if(Build.VERSION.SDK_INT<31)return null
-  val text=currentInputConnection?.getSurroundingText(0,0,0)?:return null
-  return if(text.offset>=0)(text.offset+text.selectionStart) to (text.offset+text.selectionEnd)else null
- }
  private fun startGesture(action:InputAction.Swipe){
   if(privateField||!prose||action.trace.size<2){scheduleDrain();return}
-  val generation=session;val token=++pipelineToken;val contextBefore=before(512);val contextAfter=after(512);val selection=selectionStamp();val language=action.language
+  val generation=session;val token=++pipelineToken;val origin=candidateContext();val language=action.language
   // Punctuation ahead of this gesture in the queue may have activated one-shot Shift.
   val sameModifier=action.shiftRevision==shiftRevision
   val caps=if(sameModifier && action.caps==0)shift else action.caps
@@ -908,29 +1182,81 @@ lang=prefs.getString("language","ru")?:"ru";worker.execute{
    handler.post {
     if(!alive||generation!=session||token!=pipelineToken)return@post
     gestureBusy=false
-    if(contextBefore!=before(512)||contextAfter!=after(512)||(selection!=null&&selection!=selectionStamp())){inputQueue.clear();panel.showTransientMessage("Курсор перемещён — повторите слово");return@post}
+    val current=candidateContext()
+    // A queued globe key may change the layout while this swipe is decoding.
+    if(origin.before!=current.before || origin.after!=current.after || origin.selected!=current.selected ||
+       origin.cursor!=current.cursor){inputQueue.clear();panel.showTransientMessage("Курсор перемещён — повторите слово");return@post}
     val ic=currentInputConnection
     if(values.isNotEmpty()&&ic!=null){
-     val rendered=values.map{if(caps==2)it.uppercase()else if(caps==1)it.replaceFirstChar{c->c.titlecase()}else it}
-     ic.beginBatchEdit();if(before().lastOrNull()?.let{it.isLetterOrDigit()}==true)ic.commitText(" ",1);ic.commitText(rendered[0],1);ic.endBatchEdit()
-     gestureCommit=GestureCommit(rendered[0],before(512),after(512))
-     panel.updateKeys();panel.setCandidates(rendered)
+     val contextBefore=origin.before
+     val gap=contextBefore.lastOrNull()?.isLetterOrDigit()==true
+     val preceding=if(gap)contextBefore+" " else contextBefore
+     val options=typingSettings()
+     val rendered=values.map{
+      when{
+       caps==2->it.uppercase()
+       caps==1->it.replaceFirstChar{c->c.titlecase()}
+       options.enabled->WritingRules.completion(it,language,preceding,options.personal)
+       else->it
+      }
+     }
+     val separateRight=origin.after.firstOrNull()?.isLetterOrDigit()==true
+     val inserted=(if(gap)" "else "")+rendered[0]+(if(separateRight)" "else "")
+     val selected=if(origin.selected.isNullOrEmpty())"" else ic.getSelectedText(InputConnection.GET_TEXT_WITH_STYLES)
+     if(selected==null || selected.hasProtectedStyle() || !selected.contentEquals(origin.selected.orEmpty())){
+      refresh();scheduleDrain();return@post
+     }
+     if(ic.commitText(inserted,1)){
+      val snapshot=candidateContext()
+      // A filter can reject a swipe even if the draft already ends in that
+      // exact word. Require real cursor movement before arming word deletion.
+      if(acceptedExpansion(ic,current,0,0,inserted,selected,snapshot)){
+       gestureCommit=GestureCommit(inserted,snapshot,rendered)
+       if(separateRight)snapshot.end()?.let{candidateGap=CandidateGap(it,snapshot.before.takeLast(48),snapshot.after.take(24))}
+       panel.updateKeys();panel.setCandidates(rendered,snapshot=snapshot)
+      }else refresh()
+     }else refresh()
     }else panel.showTransientMessage("Не удалось распознать слово")
     scheduleDrain()
    }
   }
  }
 
- fun moveCursor(dx:Int,dy:Int,anchor:Int?){if(gestureBusy||inputQueue.isNotEmpty())cancelPipeline();gestureCommit=null;val ic=currentInputConnection?:return;if(selectedEnd<0)return
-  val left=before(2048);val right=after(2048);var target=selectedEnd
-  if(dx<0){var s=left;repeat(-dx){val n=TextUnits.previous(s);target-=n;s=s.dropLast(n)}}
-  if(dx>0){val iterator=android.icu.text.BreakIterator.getCharacterInstance();iterator.setText(right);iterator.first();var last=0;repeat(dx){val n=iterator.next();if(n>=0)last=n};target+=last}
+ fun moveCursor(dx:Int,dy:Int,anchor:Int?){
+  if(gestureBusy||inputQueue.isNotEmpty())cancelPipeline()
+  gestureCommit=null
+  val ic=currentInputConnection?:return
+  if(selectedEnd<0 || selectedStart<0)return
+  forgetCorrections(keepRecent=true)
   if(dy!=0){ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,if(dy<0)KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN));ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP,if(dy<0)KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN));return}
-  if(target!=selectedEnd){ic.setSelection(anchor?:target,target);selectedStart=anchor?:target;selectedEnd=target};forgetCorrections()
+  if(dx==0)return
+  // Editors return text *outside* the selection. When going back towards the
+  // anchor, walk the selected graphemes first, including entire emoji sequences.
+  val left=dx<0
+  val towardAnchor=if(left)selectedEnd>selectedStart else selectedEnd<selectedStart
+  val selected=if(towardAnchor){
+   val value=ic.getSelectedText(0)?.toString()?:return
+   if(value.length!=kotlin.math.abs(selectedStart-selectedEnd))return
+   value
+  }else ""
+  val text=if(left)before(2048)+selected else selected+after(2048)
+  val iterator=android.icu.text.BreakIterator.getCharacterInstance()
+  iterator.setText(text)
+  val start=if(left)iterator.last()else iterator.first()
+  var at=start
+  for(step in 0 until kotlin.math.abs(dx)){
+   val next=if(left)iterator.previous()else iterator.next()
+   if(next<0)break
+   at=next
+  }
+  val target=selectedEnd+at-start
+  if(target<0 || target==selectedEnd || !ic.setSelection(anchor?:target,target))return
+  selectedStart=anchor?:target;selectedEnd=target
   if(anchor==null){movedCursor=target;autoShift();panel.updateKeys()}
  }
  fun openSettings(){cancelPipeline();requestHideSelf(0);startActivity(Intent(this,SetupActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))}
  override fun onFinishInputView(finishingInput:Boolean){
+  rememberCorrection(null)
   cancelContacts()
   cancelVoice()
   super.onFinishInputView(finishingInput)

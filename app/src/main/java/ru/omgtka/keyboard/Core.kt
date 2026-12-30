@@ -47,6 +47,12 @@ object TextUnits {
   return words
  }
  fun wordAfter(text:String):String=followingWord.find(text)?.value.orEmpty()
+ internal fun wordSuffix(prefix:String,following:String):String {
+  if(following.isEmpty())return ""
+  if(following.first() !in "'’")return wordAfter(following)
+  // Keep the apostrophe only when a word actually continues across the caret.
+  return if(prefix.isEmpty())"" else wordAfter(prefix+following).drop(prefix.length)
+ }
  fun completionNeedsGap(text:String):Boolean{
   val last=text.lastOrNull()?:return false
   if(last.isWhitespace()||last in "([{“«")return false
@@ -156,6 +162,7 @@ class Lexicon(context: Context) {
    .sortedByDescending{ln((map[it]?:300).toDouble()+1)-(it.length-text.length)*.15+ln(1+60*(scores[it]?:0.0))}
    .map{caseLike(it,raw)}
   val results=if(advice.automatic!=null||advice.changedLayout||
+    text !in manual && advice.recognized && advice.alternatives.isNotEmpty()||
     text !in manual && adjacentSlip(raw,lang,advice))listOfNotNull(advice.alternatives.firstOrNull())+prefixes+advice.alternatives
    else {
     val chat=if(lang=="ru" && text !in manual && raw !in manual && SpellingPolicy.permits(raw,before))

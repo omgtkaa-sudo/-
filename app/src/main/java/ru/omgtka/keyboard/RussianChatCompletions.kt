@@ -5,6 +5,19 @@ package ru.omgtka.keyboard
  * another valid noun or inflection must never trigger automatic replacement.
  */
 internal object RussianChatCompletions {
+    // Informal spellings often carry tone. Offer their full form without
+    // marking or silently replacing them, even in the active T9 mode.
+    private val informal = mapOf(
+        "ченить" to "что-нибудь", "чёнить" to "что-нибудь", "чонить" to "что-нибудь",
+        "седня" to "сегодня", "сёдня" to "сегодня", "щас" to "сейчас", "щаз" to "сейчас",
+        "ваще" to "вообще", "ващще" to "вообще", "ничо" to "ничего", "ничё" to "ничего",
+        "чота" to "что-то", "чёто" to "что-то", "скока" to "сколько",
+        "спс" to "спасибо", "пжл" to "пожалуйста", "пжлст" to "пожалуйста",
+        "плиз" to "пожалуйста", "кста" to "кстати", "чтоль" to "что ли", "штоль" to "что ли",
+        "собстно" to "собственно", "ессно" to "естественно", "естессно" to "естественно"
+    )
+    fun fullForm(word: String) = informal[word]
+
     private val byPrefix = mapOf(
         "лай" to listOf("лайк", "лайки", "лайков", "лайкнуть", "лайкнул", "лайкнула"),
         "скр" to listOf("скрин", "скриншот", "скрины", "скриншоты"),
@@ -24,7 +37,7 @@ internal object RussianChatCompletions {
         // Avoid suppressing high-frequency words such as "страна" and "видел".
         if (text.length == 3 && text != "лай" && text != "рил" && text != "мем") return emptyList()
         if (text.startsWith("лай") && text in listOf("лай", "лайк", "лайка", "лайки", "лайков")) {
-            val preferred = when (TextUnits.wordBefore(before.trimEnd()).lowercase()) {
+            val preferred = when (TextUnits.previousPlainWord(before)) {
                 in repeated -> "лайки"
                 in counted -> "лайков"
                 else -> null

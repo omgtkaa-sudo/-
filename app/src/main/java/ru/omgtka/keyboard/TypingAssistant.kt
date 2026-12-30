@@ -41,12 +41,49 @@ internal object WrongLayout {
 /** Keep the small typo lists available while the main lexicon is indexing. */
 internal object CommonCorrections {
     private val cache=java.util.concurrent.ConcurrentHashMap<String,Map<String,String>>()
+    // Inflected forms share the same spelling error. Do not repair an
+    // arbitrary prefix of an unfinished word.
+    private val frequentForms by lazy {
+        buildMap {
+            for (ending in "я у ешь ёшь ет ёт ем ём ете ёте ут и ите ётся ется утся".split(' ')) {
+                put("прийд"+ending, "прид"+ending)
+            }
+            for (ending in "о а у ом е".split(' ')) {
+                put("колличеств"+ending, "количеств"+ending)
+                put("количест"+ending, "количеств"+ending)
+            }
+            for (ending in "ий ая ее ие его ему ей их им ими ем ую".split(' ')) {
+                put("следущ"+ending, "следующ"+ending)
+                put("будующ"+ending, "будущ"+ending)
+            }
+            // Preserve the tense and person instead of picking a more
+            // frequent neighboring verb. Only complete forms are eligible.
+            for (ending in "ть й йте л ла ли ло ю ешь ет ем ете ют на но ны нный нная нное нные".split(' ')) {
+                put("здела"+ending,"сдела"+ending)
+            }
+            for (ending in "ть л ла ло ли в".split(' ')) {
+                put("зависи"+ending,"зависе"+ending)
+                put("пробыва"+ending,"пробова"+ending)
+                put("попробыва"+ending,"попробова"+ending)
+            }
+            for (prefix in "при по у за про до пере подо ото обо на во со".split(' ')) {
+                put(prefix+"шол",prefix+"шёл")
+            }
+            put("вышол","вышел")
+            put("людми","людьми")
+            put("разьве","разве")
+            put("оффициально","официально")
+            put("рассчет","расчет")
+            put("рассчёт","расчёт")
+        }
+    }
     fun table(assets:AssetManager,language:String):Map<String,String> = cache.computeIfAbsent(language){
-        assets.open("t9/common-$language.tsv").bufferedReader().useLines { lines ->
+        val entries=assets.open("t9/common-$language.tsv").bufferedReader().useLines { lines ->
             lines.filter { it.isNotBlank() && !it.startsWith('#') }.associate {
                 it.substringBefore('\t') to it.substringAfter('\t')
             }
         }
+        if(language=="ru") RussianSpacing.joined + RussianHyphens.joined + frequentForms + entries else entries
     }
     fun input(raw:String,lang:String,before:String):String? {
         if(raw.length !in 3..24 || lang!="ru" && lang!="en") return null
@@ -64,6 +101,9 @@ internal object CommonCorrections {
         // A fast first phrase can arrive while the full dictionary is still
         // loading. Keep this tiny subset in sync with the normal ranker in tests.
         if (hit==null) {
+            if(lang=="ru")RussianChatCompletions.fullForm(key)?.let {
+                return TypingAdvice(alternatives=listOf(Lexicon.caseLike(it,raw)),recognized=true)
+            }
             if(lang!="ru" || raw!=key) return TypingAdvice()
             val phrase=when(TextUnits.previousPlainWord(before)){
                 "не" -> when(key){"нало"->"надо";"бцду"->"буду";else->null}
@@ -174,7 +214,34 @@ internal class TypingAssistant(
     fun recognized(s: String, lang: String): Boolean {
         val words = vocab(lang)
         return s !in words.fixes && (frequencies[lang]?.containsKey(s)==true ||
-            words.valid[s] and 1 != 0 || s in KEEP_LITERAL || lang == "ru" && russianForm(s))
+            words.valid[s] and 1 != 0 || s in KEEP_LITERAL || lang == "ru" &&
+            (RussianChatCompletions.fullForm(s)!=null || russianForm(s)))
+    }
+
+    // The full index contains some colloquial verb endings alongside correct
+    // forms. Require an attested, much more common verb, not just a suffix.
+    private fun verbEnding(s: String, level: T9Level, title: Boolean): TypingAdvice? {
+        if (s.length !in 4..23) return null
+        val candidate = when {
+            s.endsWith("еш") || s.endsWith("иш") || s.endsWith("ёш") -> s+"ь"
+            s.endsWith("ешся") || s.endsWith("ишся") || s.endsWith("ёшся") -> s.dropLast(2)+"ься"
+            s.endsWith("ються") || s.endsWith("уться") || s.endsWith("яться") || s.endsWith("аться") ||
+                s.endsWith("еться") || s.endsWith("ёться") -> {
+                // A valid infinitive must never be guessed from a preceding pronoun.
+                if (ru.valid[s] != 0 || s in frequencies["ru"].orEmpty()) return null
+                s.dropLast(3)+"ся"
+            }
+            else -> return null
+        }
+        val weight=ru.targets[candidate]
+        if (weight<30 || (ru.valid[candidate] and 1)==0 || (ru.valid[s] and 2)!=0 ||
+            !SuggestedWords.allow(candidate)) return null
+        val source=ru.targets[s]
+        if ((ru.valid[s] and 1)!=0 && (weight<1000 || weight<100L*maxOf(source,1))) return null
+        if (source>0 && weight<30L*source) return null
+        val rendered=if(title)candidate.replaceFirstChar{it.uppercaseChar()} else candidate
+        val automatic=level!=T9Level.CAREFUL && weight >= (if(title)500 else 100)
+        return TypingAdvice(rendered.takeIf{automatic},listOf(rendered))
     }
 
     // The automatic correction policy treats some lower-case surname collisions as typos.
@@ -395,6 +462,12 @@ internal class TypingAssistant(
             val value=rendered(it)
             return TypingAdvice(value,listOf(value))
         }
+        if(lang=="ru"){
+            RussianChatCompletions.fullForm(s)?.let {
+                return TypingAdvice(alternatives=listOf(rendered(it)),recognized=true)
+            }
+            verbEnding(s,level,title)?.let {return it}
+        }
         if (recognized(s,lang)) return TypingAdvice(recognized=true)
         if (words.valid[s] and 2 != 0) {
             // Some transpositions also occur in the surname-only index. A
@@ -487,6 +560,8 @@ internal class TypingAssistant(
             "плиз","прив","щас","спс","окей","спасибки","ага","лол","мда","пжл","кста","здарова","приветы","имхо","норм","пон",
             "постинг","стриминг","скрининг","мониторинг","тренинг","подрыхнуть",
             "клава","мейк","пруф","алиас","инет","скрин","коммент","фикс","апдейт","багфикс",
+            "террин","террина","террину","террином","террине","террины","терринов",
+            "просрать","просрал","просрала","просрали","просру","просрёшь","просрешь","просрем","просрём",
             "чтоль","штоль","чота","чёто","щасик","окейно","крутяк")
         private val NO_AUTOMATIC_TARGETS = setOf("убить","fuck","shit","bitch","dick","хуй","блядь","блять","сука","пизда")
     }

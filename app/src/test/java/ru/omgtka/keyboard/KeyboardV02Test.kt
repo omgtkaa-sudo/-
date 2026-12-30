@@ -74,6 +74,12 @@ class KeyboardV02Test {
  @Test fun gestureThenTypingKeepsOrder(){ime.swipe("helo".toList());ime.key("x");pump{text.toString()=="hello x"}}
  @Test fun queuedGesturesDoNotCancelEarlierWord(){ime.swipe("helo".toList());ime.swipe("world".toList());ime.key("x");pump{text.toString()=="hello world x"}}
  @Test fun deleteRemovesWholeGestureWord(){ime.swipe("helo".toList());ime.key("delete");pump{!ime.isDecodingGesture};assertEquals("",text.toString())}
+ @Test fun deleteAfterSwipeOnlyRemovesTheSpaceOwnedByThatSwipe(){
+  for(original in listOf("before","before ","before  ")){
+   set(original);ime.swipe("helo".toList());pump{text.toString().endsWith("hello")}
+   ime.key("delete");pump{!ime.isDecodingGesture};assertEquals(original,text.toString())
+  }
+ }
  @Test fun finishInputCancelsQueuedText(){ime.swipe("helo".toList());ime.key("x");ime.onFinishInput();Thread.sleep(200);Shadows.shadowOf(Looper.getMainLooper()).idle();assertEquals("",text.toString())}
  @Test fun movedCursorRejectsDelayedWord(){ime.swipe("helo".toList());set("other");pump{!ime.isDecodingGesture};assertEquals("other",text.toString())}
  @Test fun resamplingKeepsEndpoints(){val result=SpatialGestureDecoder.resample(listOf(GesturePoint(1f,2f),GesturePoint(1f,2f),GesturePoint(9f,2f)),24);assertEquals(24,result.size);assertEquals(GesturePoint(1f,2f),result.first());assertEquals(GesturePoint(9f,2f),result.last());assertTrue(result.all{it.x.isFinite()})}
@@ -110,6 +116,9 @@ class KeyboardV02Test {
   for(language in listOf("ru","en")){ime.lang=language;ime.panel.updateKeys();val g=ime.panel.keys.gestureLayout();val words=ime.assets.open("$language.txt").bufferedReader().readLines().map{it.substringBefore(' ')}.filter{it.length in 4..10&&it.all{c->c.isLetter()&&g.centers.containsKey(c)}}.take(600).filterIndexed{i,_->i%7==0}.take(60)
    for(word in words){val points=path(word,g,g.unit*.12f);val start=System.nanoTime();val result=ime.lexicon!!.spatialGesture(points,g,language);val ms=(System.nanoTime()-start)/1000000.0;val yes=word in result;if(yes)matched++;total++;rows.add("$language,$word,${result.joinToString("|")},$yes,$ms")}
   }
-  val folder=File(System.getProperty("keyboard.previewDir")).parentFile.resolve("verification");folder.mkdirs();File(folder,"synthetic-gesture-benchmark.csv").writeText("language,word,candidates,top3,host_ms\\n".replace("\\n","\n")+rows.joinToString("\n"));assertTrue("Synthetic top-3 $matched/$total",matched.toDouble()/total>=.85)
+  val folder=checkNotNull(File(checkNotNull(System.getProperty("keyboard.previewDir"))).parentFile).resolve("verification")
+  folder.mkdirs()
+  File(folder,"synthetic-gesture-benchmark.csv").writeText("language,word,candidates,top3,host_ms\n"+rows.joinToString("\n"))
+  assertTrue("Synthetic top-3 $matched/$total",matched.toDouble()/total>=.85)
  }
 }

@@ -108,21 +108,36 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
  var trackpadActive=false
  private var dismissEligible=false;private var dismissing=false;private var dismissX=0f;private var dismissY=0f
  fun resetDismissGesture(){animate().cancel();translationY=0f;dismissEligible=false;dismissing=false}
+ private fun beginDismiss(event:MotionEvent):Boolean {
+  if(!dismissEligible || event.pointerCount!=1)return false
+  val dx=event.rawX-dismissX;val dy=event.rawY-dismissY
+  if(abs(dx)>dp(20f)||dy< -dp(12f))dismissEligible=false
+  else if(dy>dp(40f)&&dy>abs(dx)*1.5f){
+   dismissing=true;cancelGesture()
+   return true
+  }
+  return false
+ }
  override fun onInterceptTouchEvent(event:MotionEvent):Boolean{
   when(event.actionMasked){
    MotionEvent.ACTION_DOWN->{resetDismissGesture();dismissX=event.rawX;dismissY=event.rawY;dismissEligible=event.y<=dp(42f)&&!trackpadActive}
    MotionEvent.ACTION_POINTER_DOWN->{dismissEligible=false}
-   MotionEvent.ACTION_MOVE->if(dismissEligible&&event.pointerCount==1){
-    val dx=event.rawX-dismissX;val dy=event.rawY-dismissY
-    if(abs(dx)>dp(20f)||dy< -dp(12f))dismissEligible=false
-    else if(dy>dp(40f)&&dy>abs(dx)*1.5f){dismissing=true;cancelGesture();return true}
-   }
+   MotionEvent.ACTION_MOVE->if(beginDismiss(event))return true
    MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{dismissEligible=false}
   }
   return super.onInterceptTouchEvent(event)
  }
  override fun onTouchEvent(event:MotionEvent):Boolean{
-  if(!dismissing)return super.onTouchEvent(event)
+  // An empty strip has no clickable child. Once we accept its DOWN the
+  // following events arrive here, bypassing onInterceptTouchEvent.
+  if(!dismissing){
+   if(!dismissEligible)return super.onTouchEvent(event)
+   when(event.actionMasked){
+    MotionEvent.ACTION_MOVE->beginDismiss(event)
+    MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL,MotionEvent.ACTION_POINTER_DOWN->dismissEligible=false
+   }
+   if(!dismissing)return true
+  }
   when(event.actionMasked){
    MotionEvent.ACTION_MOVE->translationY=(event.rawY-dismissY).coerceIn(0f,height.toFloat())
    MotionEvent.ACTION_UP->{val hide=event.rawY-dismissY>=dp(64f);dismissing=false;dismissEligible=false;if(hide)ime.dismissFromSwipe()else animate().translationY(0f).setDuration(120).start()}
@@ -673,7 +688,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private data class ExtraTap(var hit:Hit?,val upper:Boolean,val contactTime:Long,var gap:Gap?)
  private val extraTaps=LinkedHashMap<Int,ExtraTap>()
  private data class PendingTap(val id:Int,var hit:Hit,val contactTime:Long,var gap:Gap?,
-                               val learn:Boolean,val x:Float,val y:Float)
+                               val learn:Boolean,val x:Float,val y:Float,var outside:Boolean=false)
  private var pendingTap:PendingTap?=null
  private fun settleContacts(e:MotionEvent) {
   fun target(id:Int,first:Hit,gap:Gap):Hit? {
@@ -697,9 +712,13 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
     settlePrimary(e.getX(i),e.getY(i))
    }
   }
-  pendingTap?.let{tap->tap.gap?.let{gap->
-   target(tap.id,tap.hit,gap)?.let{tap.hit=it;tap.gap=null}
-  }}
+  pendingTap?.let{tap->
+   // The older thumb may leave the grid before either finger lifts. In
+   // particular, never turn a cancelled Send or Delete into a real command.
+   val i=e.findPointerIndex(tap.id)
+   tap.outside=i<0 || !insideGrid(e.getX(i),e.getY(i))
+   tap.gap?.let{gap->target(tap.id,tap.hit,gap)?.let{tap.hit=it;tap.gap=null}}
+  }
   if(extraTaps.isNotEmpty())for((id,tap) in extraTaps){
    val gap=tap.gap ?: continue
    target(id,tap.hit ?: continue,gap)?.let{
@@ -729,11 +748,12 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  var swiping=false
   set(value){if(value!=field){field=value;panel.invalidate()}}
  val trace=ArrayList<Char>();val points=ArrayList<PointF>();var lastMoveX=0f;var lastMoveY=0f
+ private fun variantsOf(value:String)=if(customKey!=null)KeyboardModel.alternatives(value)else ime.inputLayout.alternatives(value)
  private val hold=Runnable{resolvePendingTap();primaryGap=null;val h=pressed?:return@Runnable
   if(h.key.value==KeyboardModel.SPACE&&customKey==null){track=true;animateTrack(1f);panel.trackpadActive=true;lastMoveX=touchX;lastMoveY=touchY;ime.currentInputConnection?.finishComposingText();ime.haptic();invalidate()}
   else if(h.key.value==KeyboardModel.DELETE){repeated=true;emit(KeyboardModel.DELETE);touchHandler.postDelayed(repeatDelete,55)}
   else if(h.key.value==KeyboardModel.EMOJI && customKey==null){panel.languageMenu();cancel()}
-  else {val a=if(customKey!=null)KeyboardModel.alternatives(h.key.value)else ime.inputLayout.alternatives(h.key.value);if(a.size>1){alternatives=a;altIndex=0;ime.haptic();invalidate()}}
+  else {val a=variantsOf(h.key.value);if(a.size>1){alternatives=a;altIndex=0;ime.haptic();invalidate()}}
  }
  private val repeatDelete=object:Runnable{override fun run(){if(pressed?.key?.value==KeyboardModel.DELETE){emit(KeyboardModel.DELETE);touchHandler.postDelayed(this,55)}}}
  init{paint.typeface=Typeface.create("sans-serif",Typeface.NORMAL);isFocusable=true;importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_YES;setLayerType(LAYER_TYPE_HARDWARE,null)}
@@ -765,9 +785,10 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
     temporaryLayer?.let{keyLayer=it}
    retire()
   }
-  if(width==0||height==0){resetVirtualFocus();hits.clear();hitDetector.update(emptyList());layoutState=null;return}
+  if(width==0||height==0){virtualVariants=null;resetVirtualFocus();hits.clear();hitDetector.update(emptyList());layoutState=null;return}
   val state=LayoutState(width,height,ime.lang,keyLayer,keyShift,ime.inputLayout,keyEnter(),customKey!=null)
   if(state==old&&hits.isNotEmpty())return
+  virtualVariants=null
   if(old!=null && (old.language!=state.language || old.layer!=state.layer || old.input!=state.input || old.custom!=state.custom))resetVirtualFocus()
   layoutState=state;hits.clear();val rows=if(customKey!=null||ime.inputLayout.kind==InputKind.TEXT)KeyboardModel.rows(ime.lang,keyLayer,keyShift,keyEnter())else ime.inputLayout.rows();val pitch=height/4f;val margin=3*d
   rows.forEachIndexed{row,keys->val pad=if(row==1&&keyLayer==0&&ime.lang=="en"&&(customKey!=null||ime.inputLayout.kind==InputKind.TEXT))width*0.05f else 0f;val total=keys.sumOf{it.weight.toDouble()}.toFloat();val unit=(width-2*pad)/total;var left=pad
@@ -828,6 +849,14 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   // Keep the original letter above the finger when a long menu hits the edge.
   val home=((anchor-left)/cell).toInt().coerceIn(0,alternatives.lastIndex)
   return when{slot==home->0;slot<home->slot+1;else->slot}
+ }
+ private fun selectAlternative(x:Float){
+  val anchor=pressed?.rect?.centerX()?:return
+  // A stationary hold on a wide number key still means the original glyph.
+  if(abs(x-startX)<2*d){altIndex=0;return}
+  val cell=alternativeCell()
+  val left=alternativeLeft(anchor,cell)
+  altIndex=alternativeAt(((x-left)/cell).toInt().coerceIn(0,alternatives.lastIndex),anchor,left,cell)
  }
  private val letterInk=Rect()
  internal fun previewBox(grid:Rect):RectF?{
@@ -949,6 +978,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
    hit?.key?.value?.length==1 -> pressed=hit
   }
  }
+ private fun insideGrid(x:Float,y:Float)=x>=0f && x<=width && y>=0f && y<=height
  private fun finishPrimary(px:Float,py:Float,discard:Boolean=false){
   if(sliding && !discard && !modifierUsed)updateSlide(px,py)
   sliding=false
@@ -957,8 +987,8 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   if(!discard&&!modifierUsed&&!track&&!repeated){
    if(temporaryLayer!=null){if(shortcutLayer)nearest(px,py)?.takeIf{it.key.value.length==1}?.let{emitHit(it)}}
    else if(swiping){addSample(px,py);ime.swipe(trace.toList(),points.map{GesturePoint(it.x,it.y)},gestureLayout())}
-   else if(alternatives.isNotEmpty())emit(alternatives[altIndex])
-   else if(py in 0f..height.toFloat()&&px in 0f..width.toFloat())pressed?.let{
+   else if(alternatives.isNotEmpty()){selectAlternative(px);emit(alternatives[altIndex])}
+   else if(insideGrid(px,py))pressed?.let{
     if(learnFromDown)learnTap(it,startX,startY)
     emitHit(it,downKey==KeyboardModel.SHIFT&&it.key.value.length==1)
    }
@@ -981,20 +1011,25 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   if(!command){
    if(keyLayer!=0 || (Build.VERSION.SDK_INT<33 && primaryGap==null))return null
    if(primaryGap==null && value!=KeyboardModel.SPACE && value.singleOrNull()?.isLetter()!=true)return null
+   // Read an ordinary character on its original layer. A pending command,
+   // however, must remain cancellable even when 123 switches immediately.
+   val i=e.actionIndex
+   if(nearest(e.getX(i),e.getY(i))?.key?.value==KeyboardModel.LAYER)return null
   }
-  if(touchX !in 0f..width.toFloat() || touchY !in 0f..height.toFloat())return null
-  // The number switch is applied immediately on contact.
-  val i=e.actionIndex
-  if(nearest(e.getX(i),e.getY(i))?.key?.value==KeyboardModel.LAYER)return null
+  if(!insideGrid(touchX,touchY))return null
   return PendingTap(pointer,first,touchStarted,primaryGap,learnFromDown,startX,startY)
  }
  private fun resolvePendingTap(rejected:Int=-1) {
   val tap=pendingTap ?: return
   pendingTap=null
-  if(tap.id==rejected)return
+  if(tap.id==rejected || tap.outside)return
   val oldShift=keyShift
+  val oldLayer=keyLayer
   if(tap.learn)learnTap(tap.hit,tap.x,tap.y)
   emitHit(tap.hit,contactTime=tap.contactTime)
+  // A newline normally returns to letters. Here the user already pressed
+  // the next layer key. Keep it on its own layer until its release.
+  if(activeStream && downKey==KeyboardModel.LAYER && keyLayer!=oldLayer)switchLayer(oldLayer)
   // A held second letter's alternatives must use the newly committed case.
   if(keyShift!=oldShift && downKey?.singleOrNull()?.isLetter()==true)pressed?.rect?.let{
    pressed=nearest(it.centerX(),it.centerY())
@@ -1024,7 +1059,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private fun finishExtra(id:Int,px:Float,py:Float) {
   val tap=extraTaps.remove(id) ?: return
   // Painted keys remain locked on overlap, including Space next to Enter.
-  if(px in 0f..width.toFloat() && py in 0f..height.toFloat())tap.hit?.let {
+  if(insideGrid(px,py))tap.hit?.let {
    releaseFeedback(it)
    emitHit(it,tap.upper,tap.contactTime)
   }
@@ -1045,7 +1080,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
    ime.haptic()
    if(ime.prefs.getBoolean("sound",false))playSoundEffect(SoundEffectConstants.CLICK)
    if(h.key.value==KeyboardModel.LAYER&&keyLayer==0){temporaryLayer=0;emit(KeyboardModel.LAYER)}
-   else touchHandler.postDelayed(hold,if(h.key.value==KeyboardModel.DELETE)380 else ViewConfiguration.getLongPressTimeout().toLong())
+   else if(h.key.value!=KeyboardModel.LAYER)touchHandler.postDelayed(hold,if(h.key.value==KeyboardModel.DELETE)380 else ViewConfiguration.getLongPressTimeout().toLong())
    if(h.key.value.length==1)addSample(touchX,touchY,h)
   }
   invalidate()
@@ -1065,6 +1100,8 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
     if(!upper&&temporaryLayer==null){
      // Finish the older press once, including its selected variant or Delete repeat.
      // The new thumb owns the long-press timer from contact, regardless of lift order.
+     val first=e.findPointerIndex(pointer)
+     if(first>=0){touchX=e.getX(first);touchY=e.getY(first)}
      val earlier=pendingOnOverlap(e)
      if(pointer>=0)finishPrimary(touchX,touchY,discard=earlier!=null)
      commitOverlappingTap(e)
@@ -1088,13 +1125,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
     touchX=e.getX(i);touchY=e.getY(i)
     if(track){val dx=((touchX-lastMoveX)/(11*d)).toInt();val dy=if(anchor==null)((touchY-lastMoveY)/(36*d)).toInt()else 0;if(dx!=0||dy!=0){ime.moveCursor(dx.coerceIn(-12,12),dy,anchor);lastMoveX+=dx*11*d;if(dy!=0)lastMoveY=touchY};return true}
     if(modifierUsed)return true
-    if(alternatives.isNotEmpty()){
-     val cell=alternativeCell()
-     val anchor=pressed?.rect?.centerX()?:return true
-     val left=alternativeLeft(anchor,cell)
-     altIndex=alternativeAt(((touchX-left)/cell).toInt().coerceIn(0,alternatives.lastIndex),anchor,left,cell)
-     return true
-    }
+    if(alternatives.isNotEmpty()){selectAlternative(touchX);return true}
     if(sliding){updateSlide(touchX,touchY);return true}
     if(hypot(touchX-startX,touchY-startY)>14*d){
      touchHandler.removeCallbacks(hold)
@@ -1123,6 +1154,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  override fun performClick():Boolean{super.performClick();return true}
  internal fun retire(){
   touchBias.reset()
+  virtualVariants=null
   resetVirtualFocus()
   releaseFeedback.clear()
   trackAnimation?.cancel()
@@ -1136,6 +1168,45 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  }
  private var hover=View.NO_ID
  private var accessibilityFocus=View.NO_ID
+ // Android may reuse the same virtual child id for a different key. Cache
+ // actions only for the lifetime of the visible layout, including its case.
+ private data class VirtualVariant(val action:AccessibilityNodeInfo.AccessibilityAction,val value:String)
+ private var virtualVariants:android.util.SparseArray<List<VirtualVariant>>?=null
+ private var variantsSession=-1
+ override fun onVisibilityChanged(changedView:View,visibility:Int){
+  super.onVisibilityChanged(changedView,visibility)
+  if(visibility!=VISIBLE)virtualVariants=null
+ }
+ override fun onWindowVisibilityChanged(visibility:Int){
+  super.onWindowVisibilityChanged(visibility)
+  if(visibility!=VISIBLE)virtualVariants=null
+ }
+ private fun variantsAvailable():Boolean{
+  val state=layoutState?:return false
+  return isEnabled && isShown && windowVisibility==VISIBLE && state.language==ime.lang &&
+   state.shift==keyShift && state.layer==keyLayer && state.input==ime.inputLayout && state.custom==(customKey!=null)
+ }
+ private fun variantsFor(id:Int,key:KeyboardModel.Key):List<VirtualVariant>{
+  if(key.value.length!=1 || !variantsAvailable())return emptyList()
+  if(variantsSession!=ime.session){
+   virtualVariants=null
+   variantsSession=ime.session
+  }
+  val byKey=virtualVariants?:android.util.SparseArray<List<VirtualVariant>>().also{virtualVariants=it}
+  byKey[id]?.let{return it}
+  val actions=variantsOf(key.value).drop(1).map{value->
+   val label=when(value){
+    "ъ"->"Ввести твёрдый знак «ъ»"
+    "Ъ"->"Ввести заглавный твёрдый знак «Ъ»"
+    else->if(value.firstOrNull()?.isUpperCase()==true)"Ввести заглавную «$value»"else "Ввести «$value»"
+   }
+   // Custom accessibility actions use a nonzero high byte. A fresh id
+   // prevents a late action targeting another layout or editor.
+   VirtualVariant(AccessibilityNodeInfo.AccessibilityAction(0x7e000000 or View.generateViewId(),label),value)
+  }
+  byKey.put(id,actions)
+  return actions
+ }
  private fun description(key:KeyboardModel.Key)=when(key.value){
   KeyboardModel.DELETE->"Удалить"
   KeyboardModel.SHIFT->"Регистр"
@@ -1143,14 +1214,14 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   KeyboardModel.EMOJI->"Эмодзи"
   else->key.label
  }
- private fun virtualEvent(id:Int,type:Int) {
+ private fun virtualEvent(id:Int,type:Int,variant:String?=null) {
   val hit=hits.getOrNull(id)?:return
   val owner=parent?:return
   if(!context.getSystemService(AccessibilityManager::class.java).isEnabled)return
   val event=AccessibilityEvent.obtain(type)
   event.packageName=context.packageName
   event.className="android.widget.Button"
-  event.contentDescription=description(hit.key)
+  event.contentDescription=variant?:description(hit.key)
   event.isEnabled=isEnabled
   event.setSource(this,id)
   owner.requestSendAccessibilityEvent(this,event)
@@ -1217,6 +1288,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
    info.isFocusable=true
    info.isAccessibilityFocused=accessibilityFocus==id
    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+   for(variant in variantsFor(id,h.key))info.addAction(variant.action)
    info.addAction(if(info.isAccessibilityFocused)
     AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS
     else AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
@@ -1236,7 +1308,13 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
     }
     AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS->updateVirtualFocus(id)
     AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS->id==accessibilityFocus && updateVirtualFocus(View.NO_ID)
-    else->false
+    else->{
+     if(variantsSession!=ime.session || !variantsAvailable())return false
+     val variant=virtualVariants?.get(id)?.firstOrNull{it.action.id==action}?:return false
+     virtualEvent(id,AccessibilityEvent.TYPE_VIEW_CLICKED,variant.value)
+     emit(variant.value)
+     true
+    }
    }
   }
  }

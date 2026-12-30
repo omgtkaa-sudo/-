@@ -116,6 +116,23 @@ class KeyboardUnitTest {
  @Test fun noPersonalizedLearning(){ime.editor.imeOptions=EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;ime.onStartInput(ime.editor,false);assertTrue(ime.privateField)}
  @Test fun cursorGraphemeMovement(){text("a👍🏽b");ime.moveCursor(-1,0,null);assertEquals(5,ime.selectedEnd);ime.moveCursor(-1,0,null);assertEquals(1,ime.selectedEnd)}
  @Test fun cursorSelection(){text("hello");ime.moveCursor(-2,0,5);assertEquals(5,Selection.getSelectionStart(editable));assertEquals(3,Selection.getSelectionEnd(editable))}
+ @Test fun trackpadReversesAcrossEmojiAndCombiningLettersWithoutSplittingThem(){
+  for(unit in listOf("🙂","👍🏽","👨‍👩‍👧‍👦","е\u0301","🇷🇺")){
+   text("a"+unit+"b")
+   val middle=1+unit.length
+   fun move(dx:Int,anchor:Int,expected:Int){
+    ime.moveCursor(dx,0,anchor)
+    assertEquals(unit,anchor,Selection.getSelectionStart(editable))
+    assertEquals(unit,expected,Selection.getSelectionEnd(editable))
+   }
+   Selection.setSelection(editable,1);sync()
+   move(1,1,middle);move(-1,1,1)
+   move(2,1,middle+1);move(-3,1,0);move(1,1,1)
+   Selection.setSelection(editable,middle);sync()
+   move(-1,middle,1);move(1,middle,middle)
+   move(-2,middle,0);move(3,middle,middle+1)
+  }
+ }
  @Test fun languageSwitch(){key("language");assertEquals("ru",ime.lang);key("language");assertEquals("en",ime.lang)}
  @Test fun emojiPersistence(){ime.insertEmoji("👍🏽");assertEquals("👍🏽",editable.toString());assertTrue(ime.prefs.getString("recent","")!!.startsWith("👍🏽"))}
  @Test fun protectedEmojiNotStored(){ime.privateField=true;ime.insertEmoji("🔥");assertNull(ime.prefs.getString("recent",null))}

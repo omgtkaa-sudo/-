@@ -44,7 +44,7 @@ class QaActivity:Activity() {
 class QaRunner:Instrumentation() {
  lateinit var host:QaActivity; lateinit var ui:UiAutomation; lateinit var field:EditText
  private val avd=Build.HARDWARE in setOf("ranchu","goldfish")
- val records=JSONArray(); val keyboard="ru.omgtka.keyboard.rustore"
+ val records=JSONArray(); var keyboard="ru.omgtka.keyboard"
  var step="setup";val actions=JSONArray()
  var selectedCases:List<String> = emptyList()
  var performanceLabel="run";var performanceTypos=false
@@ -393,6 +393,54 @@ class QaRunner:Instrumentation() {
     expectCursorAtEnd("Витюша")
    }
   }
+  if("Q44" in selectedCases)case("Q44 Names, compound city, hyphen and undo after returning to a corrected word"){
+   inRussianTextEditor{
+    // A nonempty sentence prevents automatic sentence case from masking a missed name.
+    focus(host.text,"В ")
+    await("Russian lowercase keys ready"){language()=="ru" && find("н")!=null}
+    val windowId=checkNotNull(keyboardWindow()).id
+    fun sameEditor(){
+     check(keyboardWindow()?.id==windowId && main{field===host.text}){"Q44 test input changed"}
+    }
+    fun typeKeys(value:String){
+     for(c in value){
+      sameEditor()
+      tap(if(c==' ')"Пробел" else c.toString())
+     }
+    }
+    typeKeys("нижнем новгороде")
+    expectCursorAtEnd("В нижнем новгороде")
+    typeKeys(" ")
+    val place="В Нижнем Новгороде "
+    expectCursorAtEnd(place)
+    typeKeys("иван из москвы ")
+    val prefix=place+"Иван из Москвы "
+    expectCursorAtEnd(prefix)
+    typeKeys("както ")
+    val correctedAt=SystemClock.uptimeMillis()
+    expectCursorAtEnd(prefix+"как-то ")
+    typeKeys("жил")
+    expectCursorAtEnd(prefix+"как-то жил")
+    sameEditor()
+    // Move the existing selection without restarting the editor or replacing any text.
+    main{
+     check(host.hasWindowFocus() && field===host.text && field.hasFocus())
+     field.setSelection(prefix.length+2)
+    }
+    await("Q44 undo at the corrected word"){
+     sameEditor()
+     main{field.selectionStart==prefix.length+2 && field.selectionEnd==prefix.length+2} &&
+      find("Вернуть «както»")!=null
+    }
+    check(SystemClock.uptimeMillis()-correctedAt<45000L){"Q44 correction expired"}
+    tap("Вернуть «както»")
+    expect(prefix+"както жил")
+    await("Q44 cursor at the restored spelling, following word intact"){
+     sameEditor()
+     main{field.selectionStart==prefix.length+5 && field.selectionEnd==prefix.length+5}
+    }
+   }
+  }
  }
  private fun inRussianTextEditor(forceReturn:Boolean=false,block:()->Unit){
   val original=main{host.text.imeOptions to host.text.inputType}
@@ -450,7 +498,7 @@ class QaRunner:Instrumentation() {
   }
   records.put(result);sendStatus(0,Bundle().apply{putString("case",result.toString())})
  }
- override fun onCreate(arguments:Bundle?){super.onCreate(arguments);selectedCases=arguments?.getString("cases")?.split(",").orEmpty();performanceLabel=arguments?.getString("performanceLabel")?.replace(Regex("[^a-zA-Z0-9_-]"),"")?:"run";performanceTypos=arguments?.getString("performanceTypos")=="true";start()}
+ override fun onCreate(arguments:Bundle?){super.onCreate(arguments);if(arguments?.getString("edition")=="rustore")keyboard="ru.omgtka.keyboard.rustore";selectedCases=arguments?.getString("cases")?.split(",").orEmpty();performanceLabel=arguments?.getString("performanceLabel")?.replace(Regex("[^a-zA-Z0-9_-]"),"")?:"run";performanceTypos=arguments?.getString("performanceTypos")=="true";start()}
  override fun onStart(){
   try{
    check(Settings.Secure.getString(targetContext.contentResolver,Settings.Secure.DEFAULT_INPUT_METHOD)?.substringBefore('/')==keyboard){"Select the existing omg_tka keyboard before testing"}
