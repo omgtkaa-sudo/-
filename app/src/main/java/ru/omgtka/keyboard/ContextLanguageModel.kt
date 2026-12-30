@@ -24,11 +24,20 @@ class ContextLanguageModel(context:Context){
    if(pair!=null)add(pair,.72)
    // Gentle authored prior preserves useful greetings without overriding strong two-word context.
    val prior=if(pair!=null&&model.containsKey(pair)).006 else .025
-   NextWords.predict(words.last(),lang).forEachIndexed{i,word->val normalized=normalize(word);scores[normalized]=(scores[normalized]?:0.0)+prior/(i+1)}
+   NextWords.prior(words.last(),lang).forEachIndexed{i,word->val normalized=normalize(word);scores[normalized]=(scores[normalized]?:0.0)+prior/(i+1)}
   }
   return scores.map{Prediction(it.key,it.value)}.sortedWith(compareByDescending<Prediction>{it.score}.thenBy{it.word})
  }
- fun predict(before:String,lang:String):List<String> = ranked(before,lang).take(3).map{render(it.word,before,lang)}
+ // Only voluntary next-word suggestions see the longer phrase context.
+ // Autocorrection and partial-word ranking retain their calibrated scores.
+ fun predict(before:String,lang:String):List<String> = PhrasePrediction.predict(before,lang,this)
+ // In an open phrase keep room for a well-attested alternative. A lone
+ // word's frequency cannot justify a continuation for a different pair.
+ internal fun commonContinuation(pair:String,lang:String):String?{
+  val entry=models[lang]?.get(pair)?:return null
+  val (candidate,count)=entry.words.firstOrNull()?:return null
+  return candidate.takeIf{count>=4 && count*12>=entry.total}
+ }
  companion object{
   fun normalize(word:String)=word.lowercase(Locale.ROOT).replace('’','\'')
   // The prediction model uses at most two words. Do not copy or tokenize a

@@ -195,7 +195,13 @@ object KeyboardModel {
  fun rows(lang:String,layer:Int,shift:Int,enter:String):List<List<Key>> {
   fun chars(s:String)=s.map{Key(if(shift>0&&layer==0)it.uppercase() else it.toString())}
   val lines=if(layer==0) { if(lang=="ru") listOf("йцукенгшщзх","фывапролджэ","ячсмитьбю") else listOf("qwertyuiop","asdfghjkl","zxcvbnm") } else if(layer==1)listOf("1234567890","-/:;()₽&@\"",".,?!'") else listOf("[]{}#%^*+=","_\\|~<>€£$•",".,?!'")
-  return listOf(chars(lines[0]),chars(lines[1]), listOf(Key(if(layer==0)SHIFT else SYMBOL,if(layer==0)"⇧" else if(layer==1)"#+=" else "123",1.5f))+chars(lines[2])+Key(DELETE,"⌫",1.5f),listOf(Key(LAYER,if(layer==0)"123" else if(lang=="ru")"АБВ" else "ABC",1.2f),Key(EMOJI,"☺",1f),Key(SPACE,if(lang=="ru")"Пробел" else "space",4.8f),Key(ENTER,enter,1.9f)))
+  // RU has nine letters between the two controls. Keep the same eleven
+  // columns on all three alphabet rows, including in emoji search.
+  val edge=if(layer==0 && lang=="ru")1f else 1.5f
+  val modifier=Key(if(layer==0)SHIFT else SYMBOL,if(layer==0)"⇧" else if(layer==1)"#+=" else "123",edge)
+  return listOf(chars(lines[0]),chars(lines[1]), listOf(modifier)+chars(lines[2])+Key(DELETE,"⌫",edge),
+    listOf(Key(LAYER,if(layer==0)"123" else if(lang=="ru")"АБВ" else "ABC",1.2f),
+      Key(EMOJI,"☺",1f),Key(SPACE,if(lang=="ru")"Пробел" else "space",4.8f),Key(ENTER,enter,1.9f)))
  }
  fun alternatives(s:String):List<String> {val upper=s.firstOrNull()?.isUpperCase()==true; val raw=when(s.lowercase()){"е"->"е ё";"ь"->"ь ъ";"a"->"a à á â ä æ ã å ā";"e"->"e è é ê ë ē ė ę";"i"->"i ì í î ï ī";"o"->"o ò ó ô ö œ ø ō";"u"->"u ù ú û ü ū";"c"->"c ç ć č";"n"->"n ñ ń";"s"->"s ß ś š";"y"->"y ÿ";"z"->"z ž ź ż";"0"->"0 °";"-"->"- – — •";"\""->"\" « » “ ”";"'"->"' ‘ ’";"?"->"? ¿";"!"->"! ¡";"₽"->"₽ $ € £ ¥ ₴";"."->". …";else->s};return raw.split(' ').map{if(upper)it.uppercase()else it} }
 }

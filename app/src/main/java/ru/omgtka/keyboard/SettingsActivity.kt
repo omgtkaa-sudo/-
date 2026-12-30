@@ -31,9 +31,9 @@ class SetupActivity:Activity(){
  private val surface get()=if(dark)0xFF1C1C1E.toInt()else Color.WHITE
  private val ink get()=if(dark)Color.WHITE else 0xFF111114.toInt()
  private val muted get()=if(dark)0xFFADADB5.toInt()else 0xFF62626B.toInt()
- private val blue get()=if(dark)0xFF409CFF.toInt()else 0xFF0065DC.toInt()
+ private val blue get()=if(dark)0xFF63ACFF.toInt()else 0xFF005EC9.toInt()
  private fun dp(n:Int)=(n*resources.displayMetrics.density).toInt()
- private fun shape(color:Int,radius:Int=12)=GradientDrawable().apply{setColor(color);cornerRadius=dp(radius).toFloat()}
+ private fun shape(color:Int,radius:Int=19)=GradientDrawable().apply{setColor(color);cornerRadius=dp(radius).toFloat()}
  private fun label(value:String,size:Float=17f,color:Int=ink,bold:Boolean=false)=TextView(this).apply{
   text=value;textSize=size;setTextColor(color);includeFontPadding=false
   typeface=Typeface.create("sans-serif",if(bold)Typeface.BOLD else Typeface.NORMAL)
@@ -80,7 +80,9 @@ class SetupActivity:Activity(){
   val active=Settings.Secure.getString(contentResolver,Settings.Secure.DEFAULT_INPUT_METHOD)?.substringBefore('/')==packageName
   val heading=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(4),dp(10),dp(4),dp(5))}
   val title=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
-  title.addView(label("Клавиатура",33f,ink,true).apply{
+  val textScale=resources.configuration.fontScale
+  val compact=resources.configuration.screenWidthDp<370 || textScale>1.18f
+  title.addView(label("Клавиатура",if(compact)30f else 34f,ink,true).apply{
    letterSpacing=-0.035f
    if(Build.VERSION.SDK_INT>=28)isAccessibilityHeading=true
   })
@@ -90,8 +92,25 @@ class SetupActivity:Activity(){
    setImageResource(ru.omgtka.keyboard.R.drawable.icon)
    importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
   }
-  heading.addView(icon,LinearLayout.LayoutParams(dp(54),dp(54)).apply{marginStart=dp(8)})
+  if(textScale<1.38f)heading.addView(icon,LinearLayout.LayoutParams(dp(if(compact)46 else 54),dp(if(compact)46 else 54)).apply{marginStart=dp(8)})
   box.addView(heading)
+  val status=LinearLayout(this).apply{
+   gravity=Gravity.CENTER_VERTICAL
+   setPadding(dp(6),dp(10),dp(4),dp(3))
+   val on=if(dark)0xFF34D66C.toInt() else 0xFF13933E.toInt()
+   val ready=if(dark)0xFFFFB34C.toInt()else 0xFFD66C00.toInt()
+   addView(View(this@SetupActivity).apply{
+    background=shape(if(active)on else ready,5)
+    importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+   },LinearLayout.LayoutParams(dp(8),dp(8)).apply{marginEnd=dp(8)})
+   val message=when{
+    active -> "Выбрана для ввода"
+    enabled -> "Осталось выбрать клавиатуру"
+    else -> "Осталось включить в Android"
+   }
+   addView(label(message,14f,if(active)ink else muted),LinearLayout.LayoutParams(0,-2,1f))
+  }
+  box.addView(status)
   fun connection(){
    group(if(active)"ПОДКЛЮЧЕНИЕ" else "НАСТРОЙКА КЛАВИАТУРЫ"){
     action(this,"Включить клавиатуру",if(enabled)"Включена"else "",icon="keyboard"){startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))}
@@ -131,15 +150,15 @@ class SetupActivity:Activity(){
   }
   updateTypingGuide()
   footer(if(active)"Клавиатура активна. Пробный текст не сохраняется."else "Выберите «Клавиатура omg_tka 3D» в Android, чтобы проверить Т9.")
-  if(active)connection()
   group("ОФОРМЛЕНИЕ"){
    action(this,"Тема",when(prefs.getString("theme","system")){"light"->"Светлая";"dark"->"Тёмная";else->"Системная"},icon="theme"){
-    choices("Тема",listOf("Как в системе","Светлая","Тёмная"),listOf("system","light","dark"),"theme","system")}
+     chooseAppearance()}
    action(this,"Одной рукой",when(prefs.getString("hand","center")){"left"->"Левой";"right"->"Правой";else->"Выкл."},icon="hand"){
     choices("Режим одной руки",listOf("По центру","Для левой руки","Для правой руки"),listOf("center","left","right"),"hand","center")}
    toggle(this,"Полупрозрачный фон","glass",true)
   }
   footer("Размытие включается, когда его поддерживает Android. В остальных случаях фон остаётся матовым.")
+  if(active)connection()
   group("ОТКЛИК КЛАВИШ"){
    toggle(this,"Тактильный отклик","haptic",true)
    toggle(this,"Звук нажатий","sound",false)
@@ -160,7 +179,7 @@ class SetupActivity:Activity(){
    action(this,"Очистить недавние",icon="recent"){
     val dialog=sheet("Недавние эмодзи")
     dialog.second.addView(label("Очистить список? Остальные настройки и оттенки кожи сохранятся.",16f,muted).apply{setPadding(dp(20),dp(8),dp(20),dp(20))})
-    sheetButton(dialog.second,"Очистить",0xFFFF3B30.toInt()){prefs.edit().putString("recent","").apply();dialog.first.dismiss()}
+    sheetButton(dialog.second,"Очистить",if(dark)0xFFFF6961.toInt()else 0xFFD73027.toInt()){prefs.edit().putString("recent","").apply();dialog.first.dismiss()}
     sheetButton(dialog.second,"Отмена",blue){dialog.first.dismiss()};dialog.first.show()
    }
   }
@@ -182,20 +201,25 @@ class SetupActivity:Activity(){
   scroll.post{scroll.scrollTo(0,previous)}
  }
  private fun group(title:String,content:LinearLayout.()->Unit){
-  box.addView(label(title,12f,muted).apply{letterSpacing=0.035f;setPadding(dp(16),dp(21),dp(8),dp(8));if(Build.VERSION.SDK_INT>=28)isAccessibilityHeading=true})
+  box.addView(label(title,12.5f,muted).apply{
+   typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL)
+   letterSpacing=.044f
+   setPadding(dp(16),dp(21),dp(8),dp(8))
+   if(Build.VERSION.SDK_INT>=28)isAccessibilityHeading=true
+  })
   val group=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;background=shape(surface);clipToOutline=true}
   group.content();box.addView(group,LinearLayout.LayoutParams(-1,-2))
  }
  private fun footer(value:String,center:Boolean=false)=label(value,13f,muted).apply{
   setLineSpacing(dp(3).toFloat(),1f);setPadding(dp(16),dp(9),dp(16),0);if(center)gravity=Gravity.CENTER
  }.also{box.addView(it)}
- private fun row(group:LinearLayout):LinearLayout{
-  if(group.childCount>0)group.addView(View(this).apply{setBackgroundColor(if(dark)0xFF38383A.toInt()else 0xFFE2E2E7.toInt())},LinearLayout.LayoutParams(-1,maxOf(1,dp(1)/2)).apply{marginStart=dp(16)})
-  val row=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;minimumHeight=dp(51);setPadding(dp(16),dp(9),dp(16),dp(9));background=RippleDrawable(ColorStateList.valueOf(if(dark)0x22FFFFFF else 0x18000000),null,shape(Color.WHITE,0))}
+ private fun row(group:LinearLayout,icon:Boolean=false):LinearLayout{
+  if(group.childCount>0)group.addView(View(this).apply{setBackgroundColor(if(dark)0xFF38383A.toInt()else 0xFFE2E2E7.toInt())},LinearLayout.LayoutParams(-1,maxOf(1,dp(1)/2)).apply{marginStart=dp(if(icon)57 else 16)})
+  val row=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;minimumHeight=dp(50);setPadding(dp(16),dp(8),dp(16),dp(8));background=RippleDrawable(ColorStateList.valueOf(if(dark)0x22FFFFFF else 0x18000000),null,shape(Color.WHITE,0))}
   group.addView(row,LinearLayout.LayoutParams(-1,-2));return row
  }
  private fun action(group:LinearLayout,title:String,value:String="",icon:String?=null,block:()->Unit){
-  val row=row(group)
+  val row=row(group,icon!=null)
   row.isBaselineAligned=false
   if(icon!=null)row.addView(SettingsGlyph(this,icon,when(icon){"theme"->0xFF5856D6.toInt();"hand"->0xFFAF52DE.toInt();"lock"->0xFF34A853.toInt();"emoji"->0xFFFF9500.toInt();"text"->0xFF8E8E93.toInt();else->0xFF007AFF.toInt()}),LinearLayout.LayoutParams(dp(29),dp(29)).apply{marginEnd=dp(12)})
   val labels=if(value.isEmpty())label(title) else actionLabels(title,value)
@@ -227,7 +251,7 @@ class SetupActivity:Activity(){
  }
  private fun toggle(group:LinearLayout,title:String,key:String,default:Boolean){
   val row=row(group);val toggle=IosToggle(this,prefs.getBoolean(key,default))
-  row.addView(label(title),LinearLayout.LayoutParams(0,-2,1f));row.addView(toggle,LinearLayout.LayoutParams(dp(51),dp(31)).apply{marginStart=dp(12)})
+  row.addView(label(title),LinearLayout.LayoutParams(0,-2,1f));row.addView(toggle,LinearLayout.LayoutParams(dp(57),dp(28)).apply{marginStart=dp(10)})
   row.isClickable=true;row.isFocusable=true;row.contentDescription=title
   row.accessibilityDelegate=object:View.AccessibilityDelegate(){override fun onInitializeAccessibilityNodeInfo(host:View,info:AccessibilityNodeInfo){super.onInitializeAccessibilityNodeInfo(host,info);info.className="android.widget.Switch";info.isCheckable=true;info.isChecked=toggle.checked}}
   row.setOnClickListener{
@@ -240,7 +264,7 @@ class SetupActivity:Activity(){
  }
  private fun sheet(title:String):Pair<Dialog,LinearLayout>{
   val dialog=Dialog(this);dialog.window?.requestFeature(Window.FEATURE_NO_TITLE)
-  val content=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;background=shape(surface,22);setPadding(0,dp(10),0,dp(26))}
+  val content=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;background=shape(surface,28);setPadding(0,dp(10),0,dp(26));clipToOutline=true}
   content.addView(View(this).apply{background=shape(if(dark)0xFF5A5A60.toInt()else 0xFFC7C7CC.toInt(),3)},LinearLayout.LayoutParams(dp(36),dp(5)).apply{gravity=Gravity.CENTER_HORIZONTAL;bottomMargin=dp(19)})
   content.addView(label(title,21f,ink,true).apply{
    gravity=Gravity.CENTER;setPadding(dp(20),0,dp(20),dp(20))
@@ -250,7 +274,7 @@ class SetupActivity:Activity(){
   dialog.setContentView(scroll);dialog.window?.apply{setBackgroundDrawableResource(android.R.color.transparent);setLayout(-1,-2);setGravity(Gravity.BOTTOM);setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)}
   return dialog to content
  }
- private fun sheetButton(group:LinearLayout,title:String,color:Int=ink,block:()->Unit){
+ private fun sheetButton(group:LinearLayout,title:String,color:Int=ink,block:()->Unit):TextView{
   val item=label(title,18f,color).apply{gravity=Gravity.CENTER;minimumHeight=dp(52);setPadding(dp(20),dp(12),dp(20),dp(12));isClickable=true;isFocusable=true;background=RippleDrawable(ColorStateList.valueOf(0x18000000),null,shape(Color.WHITE,0));setOnClickListener{block()}}
   item.accessibilityDelegate=object:View.AccessibilityDelegate(){
    override fun onInitializeAccessibilityNodeInfo(host:View,info:AccessibilityNodeInfo){
@@ -259,11 +283,83 @@ class SetupActivity:Activity(){
    }
   }
   group.addView(item,LinearLayout.LayoutParams(-1,-2))
+  return item
+ }
+ private fun View.singleChoice(chosen:Boolean){
+  isSelected=chosen
+  isFocusable=true
+  accessibilityDelegate=object:View.AccessibilityDelegate(){
+   override fun onInitializeAccessibilityNodeInfo(host:View,info:AccessibilityNodeInfo){
+    super.onInitializeAccessibilityNodeInfo(host,info)
+    info.className="android.widget.RadioButton"
+    info.contentDescription=host.contentDescription
+    info.isCheckable=true
+    info.isChecked=chosen
+   }
+  }
+ }
+ private fun chooseAppearance(){
+  val (dialog,content)=sheet("Тема")
+  val current=prefs.getString("theme","system")?:"system"
+  val lang=prefs.getString("language","ru")?:"ru"
+  val systemDark=(resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK)==
+    android.content.res.Configuration.UI_MODE_NIGHT_YES
+  val values=listOf(Triple("system","Системная",systemDark),Triple("light","Светлая",false),Triple("dark","Тёмная",true))
+  val compact=resources.configuration.screenWidthDp<330 || resources.configuration.fontScale>1.2f
+  val modes=LinearLayout(this).apply{
+   orientation=if(compact)LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+   isBaselineAligned=false
+   setPadding(dp(8),0,dp(8),dp(6))
+  }
+  content.addView(modes,LinearLayout.LayoutParams(-1,-2))
+  for((key,name,night)in values){
+   val chosen=key==current
+   val option=LinearLayout(this).apply{
+    gravity=Gravity.CENTER
+    orientation=if(compact)LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+    setPadding(dp(2),dp(6),dp(2),dp(6))
+    background=RippleDrawable(ColorStateList.valueOf(if(dark)0x22FFFFFF else 0x14000000),null,shape(Color.WHITE,16))
+    addView(ThemeSample(this@SetupActivity,night,lang,chosen,blue),
+        LinearLayout.LayoutParams(if(compact)dp(94) else -1,dp(if(compact)80 else 94)))
+    val text=label(name,15f,if(chosen)blue else ink).apply{
+     gravity=if(compact)Gravity.START else Gravity.CENTER
+     setPadding(dp(if(compact)10 else 1),dp(7),dp(2),dp(9))
+     importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    addView(text,if(compact)LinearLayout.LayoutParams(0,-2,1f)else LinearLayout.LayoutParams(-1,-2))
+    addView(ThemeCheck(this@SetupActivity,if(dark)0xFF0A74E7.toInt()else blue,muted,chosen),
+        LinearLayout.LayoutParams(dp(24),dp(24)).apply{if(compact)marginEnd=dp(14)})
+    contentDescription=name
+    singleChoice(chosen)
+    setOnClickListener{
+     dialog.dismiss()
+     if(!chosen){
+      prefs.edit().putString("theme",key).apply()
+      refreshKeyboard()
+      render()
+     }
+    }
+   }
+   modes.addView(option,if(compact)LinearLayout.LayoutParams(-1,-2)else LinearLayout.LayoutParams(0,-2,1f))
+  }
+  sheetButton(content,"Отмена",blue){dialog.dismiss()}
+  dialog.show()
+  dialog.window?.setLayout(minOf(resources.displayMetrics.widthPixels,dp(600)),-2)
  }
  private fun choices(title:String,labels:List<String>,values:List<String>,key:String,default:String){
   val (dialog,content)=sheet(title)
-  labels.forEachIndexed{i,item->sheetButton(content,if(prefs.getString(key,default)==values[i])"$item  ✓"else item,blue){prefs.edit().putString(key,values[i]).apply();dialog.dismiss();refreshKeyboard();render()}}
-  dialog.show();dialog.window?.setLayout(-1,-2)
+  val selected=prefs.getString(key,default)
+  labels.forEachIndexed{i,name->
+   val chosen=selected==values[i]
+   val option=sheetButton(content,if(chosen)"$name  ✓"else name,if(chosen)blue else ink){
+    dialog.dismiss()
+    if(!chosen){prefs.edit().putString(key,values[i]).apply();refreshKeyboard();render()}
+   }
+   option.contentDescription=name
+   option.singleChoice(chosen)
+  }
+  dialog.show()
+  dialog.window?.setLayout(minOf(resources.displayMetrics.widthPixels,dp(600)),-2)
  }
  private fun info(title:String,message:String){
   val (dialog,content)=sheet(title)
@@ -305,8 +401,7 @@ class SetupActivity:Activity(){
    labels.addView(label(description,14f,muted).apply{setPadding(0,dp(4),0,dp(3));setLineSpacing(dp(2).toFloat(),1f)})
    item.addView(labels,LinearLayout.LayoutParams(0,-2,1f))
    item.addView(label(if(mode==active)"✓"else "",21f,blue,true).apply{gravity=Gravity.CENTER},LinearLayout.LayoutParams(dp(36),-2))
-   item.isSelected=mode==active
-   item.isFocusable=true
+   item.singleChoice(mode==active)
    item.contentDescription="$name. $description"
    item.setOnClickListener{prefs.edit().putString("t9Level",mode.id).apply();dialog.dismiss();refreshKeyboard();render()}
   }
@@ -316,7 +411,8 @@ class SetupActivity:Activity(){
  fun editPersonalWords(){
   val (dialog,content)=sheet("Личный словарь")
   val existing=prefs.getStringSet("personalWords",emptySet()).orEmpty()
-  val description=label("По одному слову в строке. Т9 не исправляет и не подчёркивает эти слова. Чтобы забыть слово, удалите его из списка.",14f,muted).apply{
+  val forms=prefs.getStringSet(PersonalWords.FORMS,emptySet()).orEmpty()
+  val description=label("Вводите по одному слову в строке. Т9 сохранит написание и предложит слово после трёх букв. Чтобы забыть слово, удалите его из списка.\n\nВаш выбор подсказок и повторные отмены Т9 учитываются до закрытия клавиатуры или смены поля.",14f,muted).apply{
    setPadding(dp(20),0,dp(20),dp(12));setLineSpacing(dp(2).toFloat(),1f)
   }
   content.addView(description)
@@ -330,16 +426,26 @@ class SetupActivity:Activity(){
    isSaveEnabled=false
    hint="Имя или новое слово"
    contentDescription="Слова без автозамены"
-   setText(existing.sorted().joinToString("\n"))
+   setText(PersonalWords.display(existing,forms))
   }
   content.addView(input,LinearLayout.LayoutParams(-1,-2).apply{marginStart=dp(16);marginEnd=dp(16)})
   sheetButton(content,"Сохранить",blue){
    val words=PersonalWords.parse(input.text.toString())
    if(words==null){
-    description.setText(R.string.personal_word_error)
-    description.setTextColor(if(dark)0xFFFF827A.toInt()else 0xFFAD2C28.toInt())
+    var start=0
+    for((index,raw) in input.text.toString().splitToSequence('\n').withIndex()){
+     val line=raw.removeSuffix("\r")
+     if(line.isNotBlank() && !PersonalWords.allowed(line.trim())){
+      input.requestFocus()
+      input.setSelection(start,start+line.length)
+      input.error="Строка ${index+1}. "+getString(R.string.personal_word_error)
+      break
+     }
+     start+=raw.length+1
+    }
    }else{
-    prefs.edit().putStringSet("personalWords",words).apply()
+    prefs.edit().putStringSet("personalWords",words)
+      .putStringSet(PersonalWords.FORMS,PersonalWords.spellings(input.text.toString())).apply()
     dialog.dismiss();refreshKeyboard();render()
    }
   }
@@ -400,10 +506,44 @@ class IosToggle @JvmOverloads constructor(context:Context,initial:Boolean=false)
  private var position=if(initial)1f else 0f
  private var animator:android.animation.ValueAnimator?=null
  private val p=Paint(3);private val r=RectF()
+ private val colors=android.animation.ArgbEvaluator()
+ private val inactive=if(ActivityTheme.dark(context))0xFF45454B.toInt()else 0xFFCBCBD1.toInt()
  init{importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO}
- fun setChecked(value:Boolean){checked=value;animator?.cancel();val target=if(value)1f else 0f;if(!android.animation.ValueAnimator.areAnimatorsEnabled()){position=target;invalidate();return};animator=android.animation.ValueAnimator.ofFloat(position,target).apply{duration=140;addUpdateListener{position=it.animatedValue as Float;invalidate()};start()}}
- override fun onDraw(c:Canvas){val h=height.toFloat();val w=width.toFloat();p.color=if(checked)0xFF34C759.toInt()else if(ActivityTheme.dark(context))0xFF39393D.toInt()else 0xFFE3E3E8.toInt();r.set(0f,0f,w,h);c.drawRoundRect(r,h/2,h/2,p);val radius=h/2-h*.065f;val x=h/2+position*(w-h);p.color=0x18000000;c.drawCircle(x,h/2+h*.04f,radius,p);p.color=Color.WHITE;c.drawCircle(x,h/2,radius,p)}
- override fun onDetachedFromWindow(){animator?.cancel();super.onDetachedFromWindow()}
+ fun setChecked(value:Boolean){
+  if(checked==value)return
+  checked=value
+  animator?.cancel()
+  val target=if(value)1f else 0f
+  if(!android.animation.ValueAnimator.areAnimatorsEnabled()){position=target;invalidate();return}
+  animator=android.animation.ValueAnimator.ofFloat(position,target).apply{
+   duration=170
+   interpolator=android.view.animation.PathInterpolator(.25f,.76f,.27f,1f)
+   addUpdateListener{position=it.animatedValue as Float;invalidate()}
+   start()
+  }
+ }
+ override fun onDraw(c:Canvas){
+  val h=height.toFloat()
+  val w=width.toFloat()
+  p.color=colors.evaluate(position,inactive,0xFF30C653.toInt()) as Int
+  r.set(0f,0f,w,h)
+  c.drawRoundRect(r,h/2,h/2,p)
+  val edge=h*.08f
+  val knob=w*.55f
+  val left=edge+(w-knob-2*edge)*position
+  r.set(left,edge+h*.035f,left+knob,h-edge+h*.04f)
+  p.color=0x27000000
+  c.drawRoundRect(r,h/2,h/2,p)
+  r.offset(0f,-h*.04f)
+  p.color=Color.WHITE
+  c.drawRoundRect(r,h/2,h/2,p)
+ }
+ override fun onDetachedFromWindow(){
+  animator?.cancel()
+  animator=null
+  position=if(checked)1f else 0f
+  super.onDetachedFromWindow()
+ }
 }
 
 private class SettingsGlyph @JvmOverloads constructor(context:Context,val name:String="info",val color:Int=0xFF007AFF.toInt()):View(context){

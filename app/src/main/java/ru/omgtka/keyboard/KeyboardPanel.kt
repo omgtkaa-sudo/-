@@ -15,24 +15,29 @@ internal fun imeBottomPadding(navigation:Int,overlay:Int,alreadyReserved:Int):In
 class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
  val density=resources.displayMetrics.density
  fun dp(n:Float)=n*density
- val backgroundColor get()=if(ime.dark())Color.rgb(35,35,39)else Color.rgb(222,224,230)
- val keyColor get()=if(ime.dark())Color.rgb(76,76,82)else Color.WHITE
- val ink get()=if(ime.dark())Color.WHITE else Color.rgb(24,24,28)
- val muted get()=if(ime.dark())Color.rgb(183,184,193)else Color.rgb(80,82,90)
- val actionColor get()=if(ime.dark())Color.rgb(52,53,60)else Color.rgb(187,191,201)
- val accent get()=if(ime.dark())Color.rgb(168,201,255)else Color.rgb(25,87,195)
+ private val appearance get()=KeyboardAppearance.of(ime.dark())
+ val backgroundColor get()=appearance.bottom
+ val keyColor get()=appearance.key
+ val ink get()=appearance.ink
+ val muted get()=appearance.secondary
+ val actionColor get()=appearance.modifier
+ val accent get()=appearance.link
+ private val symbols=KeySymbols()
+ private val addMark=SuggestionMark(false)
+ private val undoMark=SuggestionMark(true)
  lateinit var keys:KeysView;private lateinit var candidateRow:LinearLayout;private lateinit var content:LinearLayout
  private val candidateButtons=ArrayList<TextView>()
  private var candidateValues=emptyList<String>()
  private var candidateUndo=false
+ private var suggestedChange:String?=null
+ private var candidateOriginal=false
  private var completedWord:String?=null
  private var candidateRevision=0
  private var candidateCanSave=false
  private var candidateAddSlot=false
  private val regularCandidateFont=Typeface.create("sans-serif",Typeface.NORMAL)
  private val emphasizedCandidateFont=Typeface.create("sans-serif-medium",Typeface.NORMAL)
- private val candidateDividerColor get()=if(ime.dark())0x52EDEDF4 else 0x4D555767
- private val candidateSurface get()=if(ime.dark())0xFF51525A.toInt()else 0xFFFDFDFF.toInt()
+ private val candidateDividerColor get()=if(ime.dark())0x4CEDEDF4 else 0x45555767
  private var candidateContext:KeyboardService.CandidateContext?=null
  var candidateLayoutRevision=0;private set
  private var inlineViews=emptyList<View>()
@@ -48,6 +53,7 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
  fun forgetCandidates(){
   candidateRevision++
   completedWord=null
+  suggestedChange=null
   candidateContext=null
   candidateValues=emptyList()
   candidateButtons.clear()
@@ -63,10 +69,13 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
  }
  private var emojiView:LinearLayout?=null
  private var searchKeys:KeysView?=null
+ private var tonePicker:PopupWindow?=null
+ internal fun closeTones(){tonePicker?.dismiss();tonePicker=null}
  private val dismissTransient=Runnable{
   if(!ime.isDecodingGesture && !ime.voiceActive){candidateLayoutRevision++;ime.refreshCandidates()}
  }
  private fun retireGrids(){
+  closeTones()
   ime.handler.removeCallbacks(dismissTransient)
   if(::keys.isInitialized)keys.retire()
   searchKeys?.retire()
@@ -84,13 +93,14 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   val left=previewBounds.left+box.left
   val right=previewBounds.left+box.right
   val clip=canvas.save()
-  if(emojiView==null && previewBounds.top+box.top<candidateRow.bottom && candidateButtons.isNotEmpty()){
+  if(emojiView==null && previewBounds.top+box.top<candidateRow.bottom){
    // Skip a covered label as a whole for this frame. Keep the row measured and
    // do not touch button state, accessibility, or the layout of other words.
    for(i in 0 until candidateRow.childCount){
     val child=candidateRow.getChildAt(i)
     val line=(child as? TextView)?.layout
-    val half=if(line!=null && line.lineCount>0 && child.tag!=1)
+    val half=if(child is EmptyStrip && child.text.isEmpty())dp(18f)
+    else if(line!=null && line.lineCount>0 && (child.tag==0 || child is EmptyStrip))
      min(child.width*.5f,line.getLineWidth(0)*.5f+dp(3f)) else child.width*.5f
     val center=candidateRow.left+child.left+child.width*.5f
     if(center+half>left-dp(1f) && center-half<right+dp(1f))
@@ -140,8 +150,13 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   }
   when(event.actionMasked){
    MotionEvent.ACTION_MOVE->translationY=(event.rawY-dismissY).coerceIn(0f,height.toFloat())
-   MotionEvent.ACTION_UP->{val hide=event.rawY-dismissY>=dp(64f);dismissing=false;dismissEligible=false;if(hide)ime.dismissFromSwipe()else animate().translationY(0f).setDuration(120).start()}
-   MotionEvent.ACTION_CANCEL->{dismissing=false;dismissEligible=false;animate().translationY(0f).setDuration(120).start()}
+   MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{
+    val hide=event.actionMasked==MotionEvent.ACTION_UP && event.rawY-dismissY>=dp(64f)
+    dismissing=false;dismissEligible=false
+    if(hide)ime.dismissFromSwipe()
+    else if(!android.animation.ValueAnimator.areAnimatorsEnabled())resetDismissGesture()
+    else animate().translationY(0f).setDuration(120).start()
+   }
    MotionEvent.ACTION_POINTER_DOWN->{resetDismissGesture()}
   }
   return true
@@ -189,6 +204,15 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   if(needed!=paddingBottom)setPadding(paddingLeft,paddingTop,paddingRight,needed)
  }
  fun shape(color:Int,r:Float=9f)=GradientDrawable().apply{setColor(color);cornerRadius=dp(r)}
+ private fun activeChild(source:View):Boolean{
+  if(!ime.ownsPanel(this) || visibility!=VISIBLE || !source.isEnabled)return false
+  var v:View=source
+  while(v!==this){
+   if(v.visibility!=VISIBLE)return false
+   v=v.parent as? View?:return false
+  }
+  return !source.isAttachedToWindow || source.isShown && source.windowVisibility==VISIBLE
+ }
  fun button(label:String,fitLabel:Boolean=false,action:()->Unit):TextView=object:TextView(context){
   private var downRevision=-1
   override fun dispatchTouchEvent(event:MotionEvent):Boolean{
@@ -204,28 +228,83 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   }
   // The prediction strip is measured in a weighted row. Resolve font size in that
   // same pass so the very first frame after a keystroke already shows the word.
-  override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
-   if(fitLabel && text.isNotEmpty()){
-    val room=MeasureSpec.getSize(widthMeasureSpec)-paddingLeft-paddingRight-dp(3f)
-    if(room>0 && MeasureSpec.getMode(widthMeasureSpec)!=MeasureSpec.UNSPECIFIED){
-     val target=when(tag){2->14f;3->16f;else->17f}
-     val sp=android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,1f,resources.displayMetrics)
-     val maxSize=minOf(dp(24f),target*sp)
-     val minSize=minOf(dp(15f),11f*sp)
-     val actual=paint.measureText(text,0,text.length)
-     val size=if(actual>0f)(textSize*room/actual).coerceIn(minSize,maxSize)else maxSize
-     if(abs(textSize-size)>.25f)setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,size)
+   private val fittingPaint=if(fitLabel)android.text.TextPaint() else null
+   private fun measuredWidth(p:android.text.TextPaint):Float =
+     if(tag==2 || tag==3)android.text.Layout.getDesiredWidth(text,p)
+     else p.measureText(text,0,text.length)
+
+   override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
+    val p=fittingPaint
+    if(p!=null && text.isNotEmpty()){
+     val room=MeasureSpec.getSize(widthMeasureSpec)-paddingLeft-paddingRight-dp(2f)
+     if(room>0 && MeasureSpec.getMode(widthMeasureSpec)!=MeasureSpec.UNSPECIFIED){
+      val target=when(tag){2->14f;3->16f;else->17f}
+      fun scaled(sp:Float)=android.util.TypedValue.applyDimension(
+         android.util.TypedValue.COMPLEX_UNIT_SP,sp,resources.displayMetrics)
+      val maxSize=minOf(dp(24f),scaled(target))
+      val minSize=minOf(maxSize,dp(12.5f),scaled(11f))
+      // Letter advances are rounded at small sizes. Start from the target
+      // (not the previous suggestion) and confirm a tight fit at its real size.
+      p.set(paint)
+      p.textSize=maxSize
+      val natural=measuredWidth(p)
+      if(natural>room){
+       p.textSize=(maxSize*room/natural).coerceIn(minSize,maxSize)
+       if(p.textSize>minSize){
+        val width=measuredWidth(p)
+        if(width>room)p.textSize=maxOf(minSize,p.textSize*room/width-dp(.4f))
+       }
+      }
+      if(abs(textSize-p.textSize)>.04f)setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,p.textSize)
+     }
     }
+    super.onMeasure(widthMeasureSpec,heightMeasureSpec)
    }
-   super.onMeasure(widthMeasureSpec,heightMeasureSpec)
+  private val symbol=when(label){
+   "◎"->KeyboardModel.LANGUAGE
+   "♩"->KeyboardModel.VOICE
+   "⌫"->KeyboardModel.DELETE
+   else->null
   }
-  private val iconPaint=Paint(3);private val iconBounds=RectF();override fun onDraw(c:Canvas){val name=text.toString();if(name!="◎"&&name!="♩"&&name!="⚙"){super.onDraw(c);return};val p=iconPaint.apply{color=ink;style=Paint.Style.STROKE;strokeWidth=dp(1.7f);strokeCap=Paint.Cap.ROUND};val cx=width/2f;val cy=height/2f
- if(name=="⚙"){c.drawCircle(cx,cy,dp(6f),p);c.drawCircle(cx,cy,dp(2f),p);for(i in 0..7){val a=i*Math.PI/4;c.drawLine(cx+dp(6f)*kotlin.math.cos(a).toFloat(),cy+dp(6f)*kotlin.math.sin(a).toFloat(),cx+dp(10f)*kotlin.math.cos(a).toFloat(),cy+dp(10f)*kotlin.math.sin(a).toFloat(),p)}}else if(name=="◎"){c.drawCircle(cx,cy,dp(10f),p);c.drawOval(iconBounds.apply{set(cx-dp(5f),cy-dp(10f),cx+dp(5f),cy+dp(10f))},p);c.drawLine(cx-dp(10f),cy,cx+dp(10f),cy,p);c.drawLine(cx-dp(8f),cy-dp(5f),cx+dp(8f),cy-dp(5f),p);c.drawLine(cx-dp(8f),cy+dp(5f),cx+dp(8f),cy+dp(5f),p)}else{c.drawRoundRect(iconBounds.apply{set(cx-dp(4f),cy-dp(11f),cx+dp(4f),cy+dp(3f))},dp(4f),dp(4f),p);c.drawArc(iconBounds.apply{set(cx-dp(8f),cy-dp(6f),cx+dp(8f),cy+dp(8f))},0f,180f,false,p);c.drawLine(cx,cy+dp(8f),cx,cy+dp(12f),p);c.drawLine(cx-dp(4f),cy+dp(12f),cx+dp(4f),cy+dp(12f),p)}
- }}.apply{text=label;textSize=17f;gravity=Gravity.CENTER;setTextColor(ink);setPadding(0,dp(8f).toInt(),0,dp(8f).toInt());isClickable=true;isFocusable=true;contentDescription=label;setOnClickListener{ime.haptic();action()};background=shape(Color.TRANSPARENT);accessibilityDelegate=object:View.AccessibilityDelegate(){override fun onInitializeAccessibilityNodeInfo(host:View,info:AccessibilityNodeInfo){super.onInitializeAccessibilityNodeInfo(host,info);info.className="android.widget.Button"}}}
- fun updateMaterial(){val alpha=if(ime.glassActive)205 else 255
-  val top=if(ime.dark())Color.argb(alpha,44,45,52)else Color.argb(alpha,236,238,244)
-  val bottom=if(ime.dark())Color.argb(alpha,31,32,38)else Color.argb(alpha,222,225,232)
-  background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,intArrayOf(top,bottom)).apply{cornerRadii=floatArrayOf(dp(18f),dp(18f),dp(18f),dp(18f),0f,0f,0f,0f)}
+  override fun onDraw(c:Canvas){
+   if(symbol==null){super.onDraw(c);return}
+   val size=if(symbol==KeyboardModel.DELETE).95f else 1.13f
+   val s=minOf(dp(size),width/26f,height/26f)
+   symbols.draw(c,symbol,width*.5f,height*.5f,s,if(isPressed)accent else ink)
+ }}.apply{
+  text=label;textSize=17f;gravity=Gravity.CENTER;setTextColor(ink)
+  setPadding(0,dp(8f).toInt(),0,dp(8f).toInt())
+  isClickable=true;isFocusable=true;contentDescription=label
+  setOnClickListener{source->
+   if(!activeChild(source) || fitLabel && candidateButtons.none{it===source})return@setOnClickListener
+   ime.haptic();action()
+  }
+  background=shape(Color.TRANSPARENT)
+  accessibilityDelegate=object:View.AccessibilityDelegate(){
+   override fun onInitializeAccessibilityNodeInfo(host:View,info:AccessibilityNodeInfo){
+    super.onInitializeAccessibilityNodeInfo(host,info)
+    info.className="android.widget.Button"
+   }
+  }
+ }
+ fun updateMaterial(){background=appearance.background(density,ime.glassActive)}
+ private inner class EmptyStrip:TextView(context) {
+  private val grip=Paint(Paint.ANTI_ALIAS_FLAG)
+  init{
+   gravity=Gravity.CENTER
+   textSize=13f
+   setTextColor(muted)
+   maxLines=1
+   ellipsize=android.text.TextUtils.TruncateAt.END
+  }
+  override fun onDraw(c:Canvas){
+   if(text.isNotEmpty()){super.onDraw(c);return}
+   // The parent clips the handle as a whole when a preview covers it.
+   grip.color=if(ime.dark())0x59D8DBE5 else 0x52545B6A
+   val cx=width*.5f
+   val cy=height*.45f
+   c.drawRoundRect(cx-dp(18f),cy-dp(2f),cx+dp(18f),cy+dp(2f),dp(2f),dp(2f),grip)
+  }
  }
  fun rebuild(){
   // An old grid can still own a pending long press even if it has never
@@ -235,11 +314,15 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   candidateRow=LinearLayout(context).apply{orientation=HORIZONTAL;gravity=Gravity.CENTER_VERTICAL};addView(candidateRow,LayoutParams(-1,dp(42f).toInt()))
   content=LinearLayout(context).apply{orientation=HORIZONTAL;gravity=Gravity.CENTER};addView(content,LayoutParams(-1,-2))
   val hand=ime.prefs.getString("hand","center")
-  if(hand=="right")content.addView(button("›"){ime.prefs.edit().putString("hand","center").apply();rebuild()},LayoutParams(0,-1,0.18f))
+  fun expand(arrow:String)=button(arrow){
+   ime.prefs.edit().putString("hand","center").apply()
+   showKeys()
+  }.apply{contentDescription="Развернуть клавиатуру"}
+  if(hand=="right")content.addView(expand("›"),LayoutParams(0,-1,0.18f))
   keys=KeysView(this);content.addView(keys,LayoutParams(0,dp(if(resources.configuration.orientation==2)180f else 216f).toInt(),0.82f))
-  if(hand=="left")content.addView(button("‹"){ime.prefs.edit().putString("hand","center").apply();rebuild()},LayoutParams(0,-1,0.18f))
+  if(hand=="left")content.addView(expand("‹"),LayoutParams(0,-1,0.18f))
   val footer=LinearLayout(context).apply{gravity=Gravity.CENTER_VERTICAL;setPadding(dp(12f).toInt(),0,dp(12f).toInt(),0)}
-  val globe=button("◎"){ime.key(KeyboardModel.LANGUAGE)};globe.contentDescription="Переключить русский и английский";globe.setOnLongClickListener{languageMenu();true};footer.addView(globe,LayoutParams(dp(48f).toInt(),-1))
+  val globe=button("◎"){ime.key(KeyboardModel.LANGUAGE)};globe.contentDescription="Переключить русский и английский";globe.setOnLongClickListener{if(activeChild(it)){languageMenu();true}else false};footer.addView(globe,LayoutParams(dp(48f).toInt(),-1))
   if(ime.inputLayout.kind==InputKind.TEXT)footer.addView(View(context),LayoutParams(0,-1,1f))else footer.addView(button(ime.enterLabel().let{if(it=="↵")"Ввод"else it}){ime.key(KeyboardModel.ENTER)}.apply{setTextColor(accent)},LayoutParams(0,-1,1f))
   
   footer.addView(button("♩"){ime.voice()}.apply{contentDescription="Диктовка"},LayoutParams(dp(44f).toInt(),-1));addView(footer,LayoutParams(-1,dp(44f).toInt()))
@@ -267,6 +350,7 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   if(inlineViews.isNotEmpty()){renderInlineSuggestions();return}
   val displayed=values.take(3)
   if(candidateValues!=displayed || candidateContext!=snapshot || completedWord!=previousWord ||
+     candidateOriginal!=original || suggestedChange!=automatic ||
      candidateUndo!=undoFirst || candidateCanSave!=(canSave && original)){
    candidateRevision++
    candidateButtons.forEach{it.cancelLongPress();it.cancelPendingInputEvents()}
@@ -274,16 +358,18 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   candidateValues=displayed
   candidateContext=if(candidateValues.isEmpty())null else snapshot?:ime.candidateContext()
   candidateUndo=undoFirst
+  candidateOriginal=original
+  suggestedChange=automatic
   completedWord=previousWord
   candidateCanSave=canSave && original
   candidateAddSlot=candidateCanSave && candidateValues.size==2
   if(candidateValues.isEmpty()){
    candidateButtons.clear()
    val message=if(ime.privateField)"Защищённый ввод"else if(ime.prose && ime.lexicon==null)"Подготовка словаря…"else ""
-   val existing=candidateRow.getChildAt(0)as? TextView
-   if(candidateRow.childCount==1&&existing!=null&&!existing.isClickable){if(existing.text.toString()!=message)existing.text=message;return}
+   val existing=candidateRow.getChildAt(0)as? EmptyStrip
+   if(candidateRow.childCount==1&&existing!=null){if(existing.text.toString()!=message)existing.text=message;return}
    candidateRow.removeAllViews()
-   candidateRow.addView(TextView(context).apply{text=message;textSize=12f;setTextColor(muted);gravity=Gravity.CENTER},LayoutParams(-1,-1))
+   candidateRow.addView(EmptyStrip().apply{text=message},LayoutParams(-1,-1))
    return
   }
   val count=candidateValues.size+if(candidateAddSlot)1 else 0
@@ -291,20 +377,28 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
    candidateRow.removeAllViews();candidateButtons.clear()
    for(i in 0 until count){
     val item=button("",fitLabel=true){
-     if(candidateContext!=ime.candidateContext()){ime.refreshCandidates()}
-     else if(i==0 && candidateUndo)ime.restoreOriginal()
-     else if(i==2 && candidateAddSlot)ime.keepPersonalWord(candidateValues.first())
-     else if(completedWord!=null){
-      val snapshot=candidateContext
-      val value=candidateValues.getOrNull(i)
-      if(snapshot!=null && value!=null)ime.pickCompleted(snapshot,completedWord!!,value)
+     val snapshot=candidateContext
+     val value=candidateValues.getOrNull(i)
+     // Do the expensive editor read once, at commit time, never in both
+     // the strip and the service. An old undo must match the shown word.
+     if(snapshot==null)ime.refreshCandidates()
+     else if(i==0 && candidateUndo)ime.restoreVisible(snapshot)
+     else if(i==2 && candidateAddSlot){
+      if(snapshot==ime.candidateContext())ime.keepPersonalWord(candidateValues.first())
+      else ime.refreshCandidates()
+     }else if(value!=null){
+      val completed=completedWord
+      if(completed!=null)ime.pickCompleted(snapshot,completed,value)
+      else ime.pickVisible(value,snapshot,candidateValues,suggestedChange,candidateUndo)
      }
-     else candidateValues.getOrNull(i)?.let{ime.pickCandidate(it)}
     }.apply{
      maxLines=1;includeFontPadding=false
      setPadding(dp(6f).toInt(),0,dp(6f).toInt(),0)
      ellipsize=android.text.TextUtils.TruncateAt.END
      if(i==0)setOnLongClickListener{
+      // Consume a retired long press. Falling through asks Android to
+      // open a context menu for a button that no longer has a parent.
+      if(candidateButtons.getOrNull(i)!==it || !activeChild(it))return@setOnLongClickListener true
       if(candidateCanSave && candidateContext==ime.candidateContext()){
        candidateValues.firstOrNull()?.let{ime.keepPersonalWord(it)}
        true
@@ -316,7 +410,7 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
     if(i<count-1)candidateRow.addView(View(context).apply{
      setBackgroundColor(candidateDividerColor)
      importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO
-    },LayoutParams(maxOf(1,dp(.65f).toInt()),dp(19f).toInt()))
+    },LayoutParams(maxOf(1,dp(.5f).roundToInt()),dp(21f).toInt()))
    }
   }
   candidateButtons.forEachIndexed{i,item->
@@ -326,12 +420,17 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
    val highlighted=i==1 && value==automatic
    val typo=i==0 && misspelled
    val label=when{
-    add->"+  В словарь"
-    isUndo->"↶  $value"
+    add->"+ В словарь"
+    isUndo->"↶ $value"
     i==0 && original->"“$value”"
     else->value
    }
-   if(item.text.toString()!=label){item.text=label;item.requestLayout()}
+   if(item.text.toString()!=label || (isUndo || add)!=(item.tag==2 || item.tag==3)){
+    item.text=if(add||isUndo)android.text.SpannableString(label).apply{
+     setSpan(if(add)addMark else undoMark,0,2,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }else label
+    item.requestLayout()
+   }
    item.contentDescription=when{
     add->"Добавить в словарь"
     isUndo->"Вернуть «$value»"
@@ -339,8 +438,9 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
    }
    item.isLongClickable=i==0 && candidateCanSave
    item.setTextColor(when{
-    typo->if(ime.dark())0xFFFF8882.toInt() else 0xFFAD2C28.toInt()
-    isUndo||add->accent
+    typo->if(ime.dark())0xFFFF9B95.toInt() else 0xFFA72420.toInt()
+    highlighted || isUndo->appearance.tintedText
+    add->accent
     else->ink
    })
    item.paintFlags=if(typo)item.paintFlags or Paint.UNDERLINE_TEXT_FLAG else item.paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
@@ -348,8 +448,12 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
    if(item.tag!=style){
     item.tag=style
     item.typeface=if(highlighted)emphasizedCandidateFont else regularCandidateFont
-    val mask=shape(Color.WHITE,10f)
-    val fill=shape(if(highlighted)candidateSurface else Color.TRANSPARENT,10f)
+    val mask=shape(Color.WHITE,17f)
+    val fill=shape(when{
+     highlighted->appearance.recommendation
+     isUndo->appearance.undo
+     else->Color.TRANSPARENT
+    },17f)
     val pressed=android.content.res.ColorStateList.valueOf(if(ime.dark())0x22FFFFFF else 0x16000000)
     item.background=android.graphics.drawable.InsetDrawable(android.graphics.drawable.RippleDrawable(pressed,fill,mask),
       dp(4f).toInt(),dp(4f).toInt(),dp(4f).toInt(),dp(4f).toInt())
@@ -362,13 +466,20 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
     i==0 && original->"Оставить как набрано"
     else->null
    }
-   if(i<count-1)candidateRow.getChildAt(i*2+1).alpha=if(automatic!=null && candidateValues.getOrNull(1)==automatic).2f else 1f
+   if(i<count-1)candidateRow.getChildAt(i*2+1).alpha=when{
+    automatic!=null && candidateValues.getOrNull(1)==automatic -> 0f
+    isUndo -> 0f
+    else -> 1f
+   }
   }
  }
  fun languageMenu(){val menu=PopupMenu(ContextThemeWrapper(context,if(ime.dark())android.R.style.Theme_Material else android.R.style.Theme_Material_Light),this);listOf("Русский","English","Эмодзи","Для левой руки","По центру","Для правой руки","Другая клавиатура…","Настройки").forEach{menu.menu.add(it)}
-  menu.setOnMenuItemClickListener{when(it.title.toString()){
-   "Русский"->{ime.lang="ru";ime.layer=0;ime.prefs.edit().putString("language","ru").apply();showKeys()}
-   "English"->{ime.lang="en";ime.layer=0;ime.prefs.edit().putString("language","en").apply();showKeys()}
+  val menuSession=ime.session
+  menu.setOnMenuItemClickListener{
+   if(menuSession!=ime.session || !ime.ownsPanel(this@KeyboardPanel))return@setOnMenuItemClickListener false
+   when(it.title.toString()){
+   "Русский"->{ime.selectLanguage("ru");showKeys()}
+   "English"->{ime.selectLanguage("en");showKeys()}
    "Эмодзи"->showEmoji()
    "Для левой руки"->{ime.prefs.edit().putString("hand","left").apply();showKeys()}
    "Для правой руки"->{ime.prefs.edit().putString("hand","right").apply();showKeys()}
@@ -378,6 +489,7 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   };true};menu.show() }
  fun showEmoji(){
   retireGrids()
+  forgetCandidates()
   removeAllViews()
   val catalog=EmojiKeywordsCache.get(context)
   val landscape=resources.configuration.orientation==2
@@ -386,6 +498,9 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   val showArtwork=ime.prefs.getString("emoji_style","3d")=="3d"
   val box=LinearLayout(context).apply{orientation=VERTICAL}
   emojiView=box
+  val ownerSession=ime.session
+  fun activeEmoji()=ime.session==ownerSession && ime.ownsPanel(this@KeyboardPanel) &&
+      emojiView===box && box.parent===this@KeyboardPanel && box.visibility==VISIBLE
   addView(box,LayoutParams(-1,-2))
   updateMaterial()
   val header=LinearLayout(context).apply{gravity=Gravity.CENTER_VERTICAL}
@@ -403,26 +518,60 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
    textSize=16f
    gravity=Gravity.CENTER_VERTICAL
    maxLines=1
+   includeFontPadding=false
    ellipsize=android.text.TextUtils.TruncateAt.START
-   setPadding(dp(10f).toInt(),0,dp(8f).toInt(),0)
-   background=shape(if(ime.dark())0xFF44444B.toInt()else 0xFFD2D4DB.toInt(),10f)
+   setPadding(dp(12f).toInt(),0,dp(9f).toInt(),0)
+   val field=shape(if(ime.dark())0xFF46474F.toInt() else 0xFFD4D9E2.toInt(),19f)
+   val focused=shape(if(ime.dark())0xFF393D46.toInt() else 0xFFF9FBFF.toInt(),19f).apply{
+    setStroke(maxOf(1,dp(1f).roundToInt()),accent)
+   }
+   background=android.graphics.drawable.StateListDrawable().apply{
+    addState(intArrayOf(android.R.attr.state_selected),focused)
+    addState(intArrayOf(),field)
+   }
    setCompoundDrawablesWithIntrinsicBounds(EmojiSearchIcon(muted,density),null,null,null)
    compoundDrawablePadding=dp(6f).toInt()
   }
-  header.addView(searchLabel,LayoutParams(0,dp(34f).toInt(),1f))
-  val language=button("RU/EN"){
-   ime.lang=if(ime.lang=="ru")"en"else "ru"
-   ime.prefs.edit().putString("language",ime.lang).apply()
-   back.text=if(ime.lang=="ru")"АБВ"else "ABC"
-   searchKeyboard.keyLayer=0
-   searchKeyboard.searchShift=0
-   searchKeyboard.invalidateKeys()
-  }.apply{textSize=11f;contentDescription="Переключить язык поиска"}
-  header.addView(language,LayoutParams(dp(48f).toInt(),-1))
+  header.addView(searchLabel,LayoutParams(0,dp(36f).toInt(),1f))
+  val language=button("RU/EN"){}.apply{
+    setOnClickListener{
+     if(!activeEmoji())return@setOnClickListener
+    ime.haptic()
+    ime.selectLanguage(if(ime.lang=="ru")"en"else "ru",resetLayer=false)
+    back.text=if(ime.lang=="ru")"АБВ"else "ABC"
+    searchKeyboard.keyLayer=0
+    searchKeyboard.searchShift=0
+    searchKeyboard.invalidateKeys()
+    if(Build.VERSION.SDK_INT>=30)stateDescription=if(ime.lang=="ru")"Русский" else "English"
+   }
+   textSize=12f
+   typeface=emphasizedCandidateFont
+   setTextColor(accent)
+   contentDescription="Переключить язык поиска"
+   if(Build.VERSION.SDK_INT>=30)stateDescription=if(ime.lang=="ru")"Русский" else "English"
+   maxLines=1
+   setAutoSizeTextTypeUniformWithConfiguration(9,12,1,android.util.TypedValue.COMPLEX_UNIT_DIP)
+   setPadding(0,0,0,0)
+  }
+  header.addView(language,LayoutParams(dp(54f).toInt(),-1))
   val erase=button("⌫"){}
   header.addView(erase,LayoutParams(dp(46f).toInt(),-1))
-  val grid=GridView(context).apply{
-   numColumns=if(landscape)15 else 9
+  val grid=object:GridView(context){
+   private var columns=0
+   override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
+    // Choose columns before GridView measures its children. Doing this after
+    // layout removes the current cells and can leave the first frame blank.
+    val w=MeasureSpec.getSize(widthMeasureSpec)
+    val target=if(w>0)((w-dp(10f))/dp(39f)).toInt().coerceIn(5,if(landscape)18 else 12)
+       else if(landscape)15 else 9
+    if(columns!=target){
+     columns=target
+     numColumns=columns
+    }
+    super.onMeasure(widthMeasureSpec,heightMeasureSpec)
+   }
+  }.apply{
+   selector=shape(if(ime.dark())0x34FFFFFF else 0x21000000,13f)
    verticalSpacing=dp(3f).toInt()
    horizontalSpacing=dp(1f).toInt()
    isVerticalScrollBarEnabled=false
@@ -430,8 +579,8 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
    setPadding(dp(5f).toInt(),0,dp(5f).toInt(),0)
   }
   val sectionLabel=TextView(context).apply{
-   textSize=11f;letterSpacing=.06f;setTextColor(muted);maxLines=1
-   setPadding(dp(12f).toInt(),dp(4f).toInt(),0,0)
+   textSize=11.5f;letterSpacing=.06f;typeface=emphasizedCandidateFont;setTextColor(muted);maxLines=1
+   setPadding(dp(14f).toInt(),dp(4f).toInt(),0,0)
    accessibilityLiveRegion=ACCESSIBILITY_LIVE_REGION_POLITE
   }
   box.addView(sectionLabel,LayoutParams(-1,dp(24f).toInt()))
@@ -449,6 +598,7 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
     if(v.layoutParams?.height!=h)v.layoutParams=AbsListView.LayoutParams(-1,h)
     val item=shown[p]
     val value=chosen(item)
+    v.tag=item
     v.bind(value,catalog.byEmoji[value]?.name?:item.name)
     return v
    }
@@ -457,6 +607,7 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   val categoryTitles=mapOf("recent" to "Недавние","Smileys & Emotion" to "Смайлики и эмоции","People & Body" to "Люди и жесты","Animals & Nature" to "Животные и природа","Food & Drink" to "Еда и напитки","Travel & Places" to "Путешествия","Activities" to "Занятия","Objects" to "Предметы","Symbols" to "Символы","Flags" to "Флаги")
   val categoryButtons=ArrayList<EmojiCategoryView>()
   fun filter(){
+   closeTones()
    shown=when{
     query.isNotBlank()->catalog.search(query)
     group=="recent" && ime.privateField->emptyList()
@@ -466,9 +617,16 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
    adapter.notifyDataSetChanged()
    grid.setSelection(0)
    searchLabel.text=query.ifEmpty{"Поиск эмодзи"}
+   if(query.isEmpty()){
+    searchLabel.setAutoSizeTextTypeUniformWithConfiguration(11,17,1,android.util.TypedValue.COMPLEX_UNIT_DIP)
+   }else if(searchLabel.autoSizeTextType!=TextView.AUTO_SIZE_TEXT_TYPE_NONE){
+    searchLabel.setAutoSizeTextTypeWithDefaults(TextView.AUTO_SIZE_TEXT_TYPE_NONE)
+    searchLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,17f)
+   }
    searchLabel.setTextColor(if(query.isEmpty())muted else ink)
    searchLabel.contentDescription=if(query.isEmpty())"Поиск эмодзи" else "Поиск эмодзи, $query"
    searchLabel.isSelected=search
+   if(Build.VERSION.SDK_INT>=30)searchLabel.stateDescription=if(search)"Поиск открыт" else null
    sectionLabel.text=when{
     shown.isEmpty() && query.isNotBlank()->"НИЧЕГО НЕ НАЙДЕНО"
     shown.isEmpty() && ime.privateField->"ЗАЩИЩЁННЫЙ ВВОД"
@@ -495,19 +653,30 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
    if(query.isEmpty())return
    query=query.dropLast(TextUnits.previous(query));filter()
   }
-  erase.setOnClickListener{ime.haptic();if(search || query.isNotEmpty())eraseQuery() else ime.key(KeyboardModel.DELETE)}
-  erase.setOnLongClickListener{
-   if(query.isEmpty())false else {query="";ime.haptic();filter();true}
+  erase.setOnClickListener{
+   if(!activeEmoji())return@setOnClickListener
+   ime.haptic()
+   if(search || query.isNotEmpty())eraseQuery() else ime.key(KeyboardModel.DELETE)
   }
-  grid.setOnItemClickListener{_,_,p,_->
+  erase.setOnLongClickListener{
+   if(!activeEmoji() || query.isEmpty())false else {query="";ime.haptic();filter();true}
+  }
+  grid.setOnItemClickListener{_,cell,p,_->
+   if(!activeEmoji())return@setOnItemClickListener
    val item=shown.getOrNull(p)?:return@setOnItemClickListener
+   if(cell is EmojiCell && cell.tag!=item)return@setOnItemClickListener
    ime.haptic();ime.insertEmoji(chosen(item))
   }
   grid.setOnItemLongClickListener{_,view,p,_->
+   if(!activeEmoji())return@setOnItemLongClickListener false
    val item=shown.getOrNull(p)?:return@setOnItemLongClickListener false
+   if(view is EmojiCell && view.tag!=item)return@setOnItemLongClickListener false
    val variants=catalog.all.filter{it.base==item.base}
    if(variants.size<=1)return@setOnItemLongClickListener false
+   closeTones()
    val pop=PopupWindow(context)
+   tonePicker=pop
+   pop.setOnDismissListener{if(tonePicker===pop)tonePicker=null}
    val row=LinearLayout(context).apply{
     setPadding(dp(4f).toInt(),dp(4f).toInt(),dp(4f).toInt(),dp(4f).toInt());background=shape(keyColor)
    }
@@ -515,6 +684,7 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
     row.addView(EmojiCell(context,emojiTypeface,showArtwork).apply{
      bind(v.emoji,v.name);isClickable=true
      setOnClickListener{
+      if(!activeEmoji() || tonePicker!==pop || !pop.isShowing)return@setOnClickListener
       ime.insertEmoji(v.emoji)
       if(!ime.privateField)ime.prefs.edit().putString("tone_${item.base}",v.emoji).apply()
       adapter.notifyDataSetChanged()
@@ -527,11 +697,16 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
    pop.showAsDropDown(view,0,-dp(96f).toInt())
    true
   }
-  val cats=LinearLayout(context)
+  val cats=LinearLayout(context).apply{
+   background=android.graphics.drawable.InsetDrawable(
+     shape(if(ime.dark())0xFF36373F.toInt() else 0xB9F5F7FC.toInt(),19f),
+     dp(4f).roundToInt(),dp(2f).roundToInt(),dp(4f).roundToInt(),dp(3f).roundToInt())
+   setPadding(dp(5f).toInt(),0,dp(5f).toInt(),0)
+  }
   box.addView(cats,LayoutParams(-1,dp(42f).toInt()))
   categoryTitles.forEach{(kind,title)->
    val category=EmojiCategoryView(context,kind,title,ime.dark()).apply{
-    setOnClickListener{group=kind;query="";setSearch(false)}
+    setOnClickListener{if(activeEmoji()){ime.haptic();group=kind;query="";setSearch(false)}}
    }
    categoryButtons.add(category)
    cats.addView(category,LayoutParams(0,-1,1f))
@@ -552,13 +727,13 @@ class KeyboardPanel(val ime:KeyboardService):LinearLayout(ime) {
   }
   box.addView(searchKeyboard,LayoutParams(-1,dp(if(landscape)150f else 196f).toInt()))
   searchKeyboard.visibility=GONE
-  searchLabel.setOnClickListener{setSearch(!search)}
+  searchLabel.setOnClickListener{if(activeEmoji())setSearch(!search)}
   filter()
  }
 }
 
 class KeysView(val panel:KeyboardPanel):View(panel.context){
- val ime=panel.ime;val d=resources.displayMetrics.density;val paint=Paint(3);val scratch=RectF();val iconPath=Path();val touchHandler=Handler(Looper.getMainLooper());var customKey:((String)->Unit)?=null
+ val ime=panel.ime;val d=resources.displayMetrics.density;val paint=Paint(3);val scratch=RectF();private val symbols=KeySymbols();val touchHandler=Handler(Looper.getMainLooper());var customKey:((String)->Unit)?=null
  private var searchLayer=0
  var searchShift=0
  var keyLayer:Int
@@ -572,21 +747,30 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   // same through press/release frames, so measure each caption just once.
   private var size=0f
   private var baseline=0f
+  private var centerX=rect.centerX()
+  // Keep the full label for accessibility and use a quiet language mark
+  // on the key, particularly useful on the shared numbers/symbols layers.
+  private val caption=if(key.value!=KeyboardModel.SPACE)key.label else if(key.label=="Пробел")"RU" else "EN"
   internal fun drawLabel(canvas:Canvas,paint:Paint,density:Float){
    if(size==0f){
     val nominal=when{
-     key.value.length<=1 -> 24f
-     key.value==KeyboardModel.SPACE || key.value==KeyboardModel.ENTER -> 16f
+     key.value.length<=1 -> 24.5f
+     key.value==KeyboardModel.SPACE -> 11f
+     key.value==KeyboardModel.ENTER -> 16.5f
      else -> 18f
     }
     paint.textSize=nominal*density
     val space=max(1f,rect.width()-4*density)
-    val natural=paint.measureText(key.label)
+    val natural=paint.measureText(caption)
     if(natural>space)paint.textSize*=space/natural
     size=paint.textSize
     baseline=rect.centerY()-(paint.ascent()+paint.descent())/2
+    if(key.value==KeyboardModel.SPACE){
+     centerX=max(centerX,rect.right-8*density-min(space,natural)*.5f)
+     baseline=max(baseline,rect.bottom-6*density)
+    }
    }else paint.textSize=size
-   canvas.drawText(key.label,rect.centerX(),baseline,paint)
+   canvas.drawText(caption,centerX,baseline,paint)
   }
  }
  val hits=ArrayList<Hit>()
@@ -609,7 +793,11 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private fun learnTap(hit:Hit,x:Float,y:Float) {
   if(!normalTyping() || biasSession!=ime.session || hit.key.value.singleOrNull()?.isLetter()!=true)return
   val r=hit.rect
-  touchBias.observe(x<width*.5f,x-r.centerX(),y-r.centerY(),r.width(),r.height())
+  // A centre key (e.g. И) belongs to neither thumb. Splitting it by
+  // contact position would train opposite biases on perfectly even taps.
+  val middle=width*.5f
+  if(r.left<middle && r.right>middle)return
+  touchBias.observe(r.centerX()<middle,x-r.centerX(),y-r.centerY(),r.width(),r.height())
  }
  private fun letterInGap(first:Hit,x:Float,y:Float):Hit {
   if(!normalTyping() || biasSession!=ime.session || x !in 0f..width.toFloat())return first
@@ -617,7 +805,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   val horizontal=y in r.top..r.bottom
   // Neither painted surfaces nor diagonal intersections are ambiguous here.
   if(horizontal==(x in r.left..r.right))return first
-  val offset=touchBias.adjustment(x<width*.5f,horizontal,d)
+  val offset=touchBias.adjustmentAt(x,width.toFloat(),horizontal,d)
   if(offset==0f)return first
   val other=if(horizontal)nearest(x-offset,y) else nearest(x,y-offset)
   if(other==null || other===first || other.key.value.singleOrNull()?.isLetter()!=true)return first
@@ -769,9 +957,10 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  }
  fun invalidateKeys(){
   val previous=layoutState
+  val oldBase=virtualBase
   build()
   postInvalidateOnAnimation()
-  if(previous!=layoutState){
+  if(previous!=layoutState || oldBase!=virtualBase){
    sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
   }
  }
@@ -787,9 +976,16 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   }
   if(width==0||height==0){virtualVariants=null;resetVirtualFocus();hits.clear();hitDetector.update(emptyList());layoutState=null;return}
   val state=LayoutState(width,height,ime.lang,keyLayer,keyShift,ime.inputLayout,keyEnter(),customKey!=null)
-  if(state==old&&hits.isNotEmpty())return
+  if(state==old&&hits.isNotEmpty() && virtualSession==ime.session)return
   virtualVariants=null
-  if(old!=null && (old.language!=state.language || old.layer!=state.layer || old.input!=state.input || old.custom!=state.custom))resetVirtualFocus()
+  if(old==null || virtualSession!=ime.session || old.language!=state.language || old.layer!=state.layer ||
+      old.input!=state.input || old.custom!=state.custom || old.enter!=state.enter){
+   resetVirtualFocus()
+   // A screen reader may deliver a click after refreshing the whole subtree.
+   // The same index may have changed from a letter to Send or Delete.
+   virtualBase=if(virtualBase>Int.MAX_VALUE-128)64 else virtualBase+64
+   virtualSession=ime.session
+  }
   layoutState=state;hits.clear();val rows=if(customKey!=null||ime.inputLayout.kind==InputKind.TEXT)KeyboardModel.rows(ime.lang,keyLayer,keyShift,keyEnter())else ime.inputLayout.rows();val pitch=height/4f;val margin=3*d
   rows.forEachIndexed{row,keys->val pad=if(row==1&&keyLayer==0&&ime.lang=="en"&&(customKey!=null||ime.inputLayout.kind==InputKind.TEXT))width*0.05f else 0f;val total=keys.sumOf{it.weight.toDouble()}.toFloat();val unit=(width-2*pad)/total;var left=pad
    for(k in keys){val w=unit*k.weight;hits.add(Hit(k,RectF(left+margin,row*pitch+5*d,left+w-margin,(row+1)*pitch-5*d)));left+=w}}
@@ -801,15 +997,16 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   val now=SystemClock.uptimeMillis();var feedbackIndex=releaseFeedback.lastIndex;while(feedbackIndex>=0){if(now-releaseFeedback[feedbackIndex].started>=90)releaseFeedback.removeAt(feedbackIndex);feedbackIndex--}
   if(!android.animation.ValueAnimator.areAnimatorsEnabled())releaseFeedback.clear()
   val dark=ime.dark()
-  val ink=panel.ink
-  val surface=panel.keyColor
-  val actionSurface=panel.actionColor
-  keyShadow.color=if(dark)0x54000000 else 0x45545A68
-  val selected=if(dark)0xFF83848D.toInt()else 0xFFD4D7DF.toInt()
+  val style=KeyboardAppearance.of(dark)
+  val ink=style.ink
+  val surface=style.key
+  val actionSurface=style.modifier
+  keyShadow.color=style.shade
   val fadeLayer=if(trackProgress>0f)c.saveLayerAlpha(0f,0f,width.toFloat(),height.toFloat(),((1f-trackProgress)*255).toInt())else -1
   paint.textAlign=Paint.Align.CENTER
   for(index in hits.indices){
    val h=hits[index];val r=h.rect;val action=h.key.value.length>1
+   if(h.key.value.isEmpty())continue
    val active=h==pressed || (extraTaps.isNotEmpty() && extraTaps.values.any{it.hit?.rect==r})
    var feedback=if(active)1f else 0f
    if(!active)for(i in releaseFeedback.indices){
@@ -819,24 +1016,33 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
     feedback=remaining*remaining;break
    }
    val emphasized=h.key.value==KeyboardModel.ENTER && h.key.label!="↵"
-   val base=when{emphasized->if(dark)0xFF0A74E7.toInt()else 0xFF006ADF.toInt();action&&h.key.value!=KeyboardModel.SPACE->actionSurface;else->surface}
+   val shifted=h.key.value==KeyboardModel.SHIFT && keyShift>0
+   val base=when{emphasized->style.action;shifted->Color.WHITE;action&&h.key.value!=KeyboardModel.SPACE->actionSurface;else->surface}
+   val selected=when{
+    emphasized -> 0xFF004DAD.toInt()
+    shifted -> 0xFFDBDFE9.toInt()
+    else -> style.pressed
+   }
    paint.color=if(feedback>0f)Color.rgb((Color.red(base)+(Color.red(selected)-Color.red(base))*feedback).toInt(),(Color.green(base)+(Color.green(selected)-Color.green(base))*feedback).toInt(),(Color.blue(base)+(Color.blue(selected)-Color.blue(base))*feedback).toInt())else base
-   val feedbackSave=if(feedback>0f)c.save()else -1;if(feedbackSave>=0)c.translate(0f,.65f*d*feedback)
-   if(h.key.value==KeyboardModel.SHIFT&&keyShift>0)paint.color=Color.WHITE
-   val radius=min(8.5f*d,r.width()*.3f)
-   c.drawRoundRect(r.left,r.top+d,r.right,r.bottom+(.9f-.6f*feedback)*d,radius,radius,keyShadow)
+   val feedbackSave=if(feedback>0f)c.save()else -1
+   if(feedbackSave>=0)c.translate(0f,.65f*d*feedback)
+   val radius=style.radius(r.width(),r.height(),d)
+   c.drawRoundRect(r.left,r.top+d,r.right,r.bottom+(.8f-.6f*feedback)*d,radius,radius,keyShadow)
    c.drawRoundRect(r,radius,radius,paint)
-   paint.color=when{h.key.value==KeyboardModel.SHIFT&&keyShift>0->Color.BLACK;emphasized->Color.WHITE;else->ink}
-   if((h.key.value==KeyboardModel.SHIFT||h.key.value==KeyboardModel.DELETE||h.key.value==KeyboardModel.ENTER||h.key.value==KeyboardModel.EMOJI) && (h.key.value!=KeyboardModel.ENTER||h.key.label=="↵")){
-    val cx=r.centerX();val cy=r.centerY();paint.style=Paint.Style.STROKE;paint.strokeWidth=1.65f*d;paint.strokeJoin=Paint.Join.ROUND;paint.strokeCap=Paint.Cap.ROUND
-    when(h.key.value){
-     KeyboardModel.SHIFT->{val path=iconPath;path.rewind();path.moveTo(cx-9*d,cy);path.lineTo(cx,cy-9*d);path.lineTo(cx+9*d,cy);path.lineTo(cx+4*d,cy);path.lineTo(cx+4*d,cy+8*d);path.lineTo(cx-4*d,cy+8*d);path.lineTo(cx-4*d,cy);path.close();if(keyShift>0)paint.style=Paint.Style.FILL_AND_STROKE;c.drawPath(path,paint)}
-     KeyboardModel.DELETE->{val path=iconPath;path.rewind();path.moveTo(cx-10*d,cy);path.lineTo(cx-4*d,cy-7*d);path.lineTo(cx+10*d,cy-7*d);path.lineTo(cx+10*d,cy+7*d);path.lineTo(cx-4*d,cy+7*d);path.close();c.drawPath(path,paint);c.drawLine(cx,cy-3*d,cx+6*d,cy+3*d,paint);c.drawLine(cx+6*d,cy-3*d,cx,cy+3*d,paint)}
-     KeyboardModel.ENTER->{val path=iconPath;path.rewind();path.moveTo(cx+8*d,cy-6*d);path.lineTo(cx+8*d,cy+2*d);path.lineTo(cx-8*d,cy+2*d);path.lineTo(cx-3*d,cy-3*d);path.moveTo(cx-8*d,cy+2*d);path.lineTo(cx-3*d,cy+7*d);c.drawPath(path,paint)}
-     KeyboardModel.EMOJI->{c.drawCircle(cx,cy,9*d,paint);c.drawArc(cx-5*d,cy-4*d,cx+5*d,cy+5*d,15f,150f,false,paint);c.drawPoint(cx-3*d,cy-3*d,paint);c.drawPoint(cx+3*d,cy-3*d,paint)}
-    };paint.style=Paint.Style.FILL
-   }else h.drawLabel(c,paint,d)
-   if(h.key.value==KeyboardModel.SHIFT&&keyShift==2)c.drawRect(r.centerX()-7*d,r.bottom-9*d,r.centerX()+7*d,r.bottom-7*d,paint)
+   paint.color=when{shifted->Color.BLACK;emphasized->Color.WHITE;else->ink}
+   when(h.key.value){
+    KeyboardModel.SHIFT,KeyboardModel.DELETE ->
+     symbols.draw(c,h.key.value,r.centerX(),r.centerY(),minOf(.81f*d,r.width()/28f,r.height()/28f),paint.color,keyShift)
+    KeyboardModel.EMOJI ->
+     symbols.draw(c,h.key.value,r.centerX(),r.centerY(),minOf(.95f*d,r.width()/25f,r.height()/26f),paint.color)
+    KeyboardModel.SPACE -> {
+     paint.color=if(feedback>0f)ink else style.secondary
+     h.drawLabel(c,paint,d)
+    }
+    KeyboardModel.ENTER ->if(!emphasized)symbols.draw(c,h.key.value,r.centerX(),r.centerY(),d,paint.color)
+                           else h.drawLabel(c,paint,d)
+    else -> h.drawLabel(c,paint,d)
+   }
    if(feedbackSave>=0)c.restoreToCount(feedbackSave)
   }
   if(releaseFeedback.isNotEmpty())postInvalidateOnAnimation()
@@ -893,12 +1099,13 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   val top=bubble.top
   val bottom=bubble.bottom
   val x=h.rect.centerX()
-  keyShadow.color=if(dark)0x54000000 else 0x45545A68
-  val radius=min(bubble.width()*.3f,11*d)
-  c.drawRoundRect(left,top+1.4f*d,bubble.right,bottom+1.4f*d,radius,radius,keyShadow)
-  paint.color=if(dark)0xFF64656C.toInt()else surface
+  val style=KeyboardAppearance.of(dark)
+  keyShadow.color=style.shade
+  val radius=min(bubble.width()*.34f,13*d)
+  c.drawRoundRect(left,top+1.5f*d,bubble.right,bottom+1.5f*d,radius,radius,keyShadow)
+  paint.color=if(dark)0xFF686971.toInt()else surface
   c.drawRoundRect(bubble,radius,radius,paint)
-  popupOutline.color=if(dark)0x3CFFFFFF else 0x3642495C
+  popupOutline.color=if(dark)0x46FFFFFF else 0x3042495C
   c.drawRoundRect(bubble,radius,radius,popupOutline)
   if(alternatives.isNotEmpty()){
    val cell=alternativeCell()
@@ -1166,6 +1373,9 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   retire()
   super.onDetachedFromWindow()
  }
+ private var virtualSession=-1
+ private var virtualBase=0
+ internal fun virtualIdFor(index:Int)=if(index in hits.indices)virtualBase+index else View.NO_ID
  private var hover=View.NO_ID
  private var accessibilityFocus=View.NO_ID
  // Android may reuse the same virtual child id for a different key. Cache
@@ -1175,17 +1385,24 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
  private var variantsSession=-1
  override fun onVisibilityChanged(changedView:View,visibility:Int){
   super.onVisibilityChanged(changedView,visibility)
-  if(visibility!=VISIBLE)virtualVariants=null
+  if(visibility!=VISIBLE){virtualVariants=null;resetVirtualFocus()}
  }
  override fun onWindowVisibilityChanged(visibility:Int){
   super.onWindowVisibilityChanged(visibility)
-  if(visibility!=VISIBLE)virtualVariants=null
+  if(visibility!=VISIBLE){virtualVariants=null;resetVirtualFocus()}
  }
- private fun variantsAvailable():Boolean{
+ // A cached accessibility action can arrive after a new input view,
+ // an emoji panel or a different editor has replaced this key grid.
+ private fun currentGrid():Boolean{
   val state=layoutState?:return false
-  return isEnabled && isShown && windowVisibility==VISIBLE && state.language==ime.lang &&
-   state.shift==keyShift && state.layer==keyLayer && state.input==ime.inputLayout && state.custom==(customKey!=null)
+  val host=parent as? ViewGroup?:return false
+  return virtualSession==ime.session && ime.ownsPanel(panel) && host.parent===panel && host.visibility==VISIBLE &&
+   panel.visibility==VISIBLE && isEnabled && visibility==VISIBLE &&
+   (!isAttachedToWindow || isShown && windowVisibility==VISIBLE) &&
+   state.language==ime.lang && state.enter==keyEnter() && state.shift==keyShift &&
+   state.layer==keyLayer && state.input==ime.inputLayout && state.custom==(customKey!=null)
  }
+ private fun variantsAvailable()=currentGrid() && isShown && windowVisibility==VISIBLE
  private fun variantsFor(id:Int,key:KeyboardModel.Key):List<VirtualVariant>{
   if(key.value.length!=1 || !variantsAvailable())return emptyList()
   if(variantsSession!=ime.session){
@@ -1207,9 +1424,11 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   byKey.put(id,actions)
   return actions
  }
+ private fun shiftState()=when(keyShift){2->"Постоянные заглавные";1->"Заглавная буква";else->"Строчные буквы"}
  private fun description(key:KeyboardModel.Key)=when(key.value){
   KeyboardModel.DELETE->"Удалить"
-  KeyboardModel.SHIFT->"Регистр"
+  KeyboardModel.ENTER->when(key.label){"↵"->"Новая строка";"Отпр."->"Отправить";else->key.label}
+  KeyboardModel.SHIFT->if(Build.VERSION.SDK_INT>=30)"Регистр" else "Регистр, "+shiftState()
   KeyboardModel.SPACE->"Пробел"
   KeyboardModel.EMOJI->"Эмодзи"
   else->key.label
@@ -1221,9 +1440,11 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   val event=AccessibilityEvent.obtain(type)
   event.packageName=context.packageName
   event.className="android.widget.Button"
-  event.contentDescription=variant?:description(hit.key)
+  val protect=ime.privateField && type==AccessibilityEvent.TYPE_VIEW_CLICKED && hit.key.value.length==1
+  event.isPassword=protect
+  if(!protect)event.contentDescription=variant?:description(hit.key)
   event.isEnabled=isEnabled
-  event.setSource(this,id)
+  event.setSource(this,virtualIdFor(id))
   owner.requestSendAccessibilityEvent(this,event)
  }
  private fun updateHover(id:Int){
@@ -1252,7 +1473,7 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
   return when(event.actionMasked){
    MotionEvent.ACTION_HOVER_EXIT->{updateHover(View.NO_ID);true}
    MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE->{
-    val hit=nearest(event.x,event.y)
+    val hit=nearest(event.x,event.y)?.takeIf{it.key.value.isNotEmpty()}
     updateHover(if(hit==null)View.NO_ID else hits.indexOf(hit))
     hit!=null
    }
@@ -1264,15 +1485,17 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
    if(id==View.NO_ID){
     val info=AccessibilityNodeInfo.obtain(this@KeysView)
     onInitializeAccessibilityNodeInfo(info)
-    for(i in hits.indices)info.addChild(this@KeysView,i)
+    if(currentGrid())for(i in hits.indices)if(hits[i].key.value.isNotEmpty())info.addChild(this@KeysView,virtualIdFor(i))
     return info
    }
-   val h=hits.getOrNull(id)?:return null
+   val index=id-virtualBase
+   val h=hits.getOrNull(index)?.takeIf{it.key.value.isNotEmpty()}?:return null
    val info=AccessibilityNodeInfo.obtain()
    info.packageName=context.packageName
    info.className="android.widget.Button"
    info.text=h.key.label
    info.contentDescription=description(h.key)
+   if(Build.VERSION.SDK_INT>=30 && h.key.value==KeyboardModel.SHIFT)info.stateDescription=shiftState()
    info.setSource(this@KeysView,id)
    info.setParent(this@KeysView)
    val rect=Rect()
@@ -1282,36 +1505,42 @@ class KeysView(val panel:KeyboardPanel):View(panel.context){
    getLocationOnScreen(loc)
    rect.offset(loc[0],loc[1])
    info.setBoundsInScreen(rect)
+   if(!currentGrid()){
+    info.isVisibleToUser=false;info.isEnabled=false
+    return info
+   }
    info.isVisibleToUser=this@KeysView.isShown
-   info.isEnabled=this@KeysView.isEnabled
+   info.isEnabled=true
    info.isClickable=true
    info.isFocusable=true
-   info.isAccessibilityFocused=accessibilityFocus==id
+   if(Build.VERSION.SDK_INT>=29)info.isTextEntryKey=h.key.value.length==1 || h.key.value==KeyboardModel.SPACE
+   info.isAccessibilityFocused=accessibilityFocus==index
    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
-   for(variant in variantsFor(id,h.key))info.addAction(variant.action)
+   for(variant in variantsFor(index,h.key))info.addAction(variant.action)
    info.addAction(if(info.isAccessibilityFocused)
     AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS
     else AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
    return info
   }
   override fun findFocus(focus:Int):AccessibilityNodeInfo? =
-   if(focus==AccessibilityNodeInfo.FOCUS_ACCESSIBILITY && accessibilityFocus in hits.indices)
-    createAccessibilityNodeInfo(accessibilityFocus) else null
+   if(focus==AccessibilityNodeInfo.FOCUS_ACCESSIBILITY && accessibilityFocus in hits.indices && currentGrid())
+    createAccessibilityNodeInfo(virtualIdFor(accessibilityFocus)) else null
   override fun performAction(id:Int,action:Int,args:Bundle?):Boolean {
-   val hit=hits.getOrNull(id)?:return false
+   if(!currentGrid())return false
+   val index=id-virtualBase
+   val hit=hits.getOrNull(index)?.takeIf{it.key.value.isNotEmpty()}?:return false
    return when(action){
     AccessibilityNodeInfo.ACTION_CLICK->{
-     if(!isEnabled)return false
-     virtualEvent(id,AccessibilityEvent.TYPE_VIEW_CLICKED)
+     virtualEvent(index,AccessibilityEvent.TYPE_VIEW_CLICKED)
      emit(hit.key.value)
      true
     }
-    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS->updateVirtualFocus(id)
-    AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS->id==accessibilityFocus && updateVirtualFocus(View.NO_ID)
+    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS->updateVirtualFocus(index)
+    AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS->index==accessibilityFocus && updateVirtualFocus(View.NO_ID)
     else->{
      if(variantsSession!=ime.session || !variantsAvailable())return false
-     val variant=virtualVariants?.get(id)?.firstOrNull{it.action.id==action}?:return false
-     virtualEvent(id,AccessibilityEvent.TYPE_VIEW_CLICKED,variant.value)
+     val variant=virtualVariants?.get(index)?.firstOrNull{it.action.id==action}?:return false
+     virtualEvent(index,AccessibilityEvent.TYPE_VIEW_CLICKED,variant.value)
      emit(variant.value)
      true
     }

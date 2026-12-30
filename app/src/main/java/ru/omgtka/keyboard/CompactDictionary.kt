@@ -158,6 +158,23 @@ internal class CompactDictionary(assets: AssetManager, name: String, private val
                     best = minOf(best,cost)
                 }
                 if (best>2) continue
+                if (best==2) {
+                    // This prefix has spent the entire edit budget. Follow
+                    // each possible exact tail instead of visiting siblings.
+                    // An adjacent swap can still cross the prefix boundary.
+                    for (j in maxOf(0,nextDepth-2)..hi) if (row[j]==2) {
+                        val weight = finish(child, text, j)
+                        if (weight>0) hits[String(path,0,nextDepth)+text.substring(j)] = weight
+                    }
+                    for (j in maxOf(0,depth-1)..minOf(depth+1,text.length-2)) {
+                        if (prev[j]!=1 || ch!=text[j+1] || ch==text[j]) continue
+                        val tail = next(child,text[j])
+                        if (tail==0) continue
+                        val weight = finish(tail,text,j+2)
+                        if (weight>0) hits[String(path,0,nextDepth)+text[j]+text.substring(j+2)] = weight
+                    }
+                    continue
+                }
                 val weight = data[child] ushr 8
                 if (row[text.length]==2 && weight>0) hits[String(path,0,nextDepth)] = weight
                 walk(child,nextDepth)

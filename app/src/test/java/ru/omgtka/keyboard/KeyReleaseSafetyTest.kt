@@ -88,6 +88,8 @@ class KeyReleaseSafetyTest {
         val host = Robolectric.buildActivity(Activity::class.java).setup()
         try {
             host.get().setContentView(panel)
+            // Synchronize the window before dispatching real click callbacks.
+            if (panel.windowVisibility != View.VISIBLE) windowVisibility(View.VISIBLE)
             typing.set("thsi")
             layoutHeader(listOf("thsi", "this", "thus"))
             header(MotionEvent.ACTION_DOWN, 195f, 16f)
@@ -297,9 +299,9 @@ class KeyReleaseSafetyTest {
         } finally { host.pause().stop().destroy() }
     }
 
-    private fun keyId(value: String) = keys.hits.indexOfFirst { it.key.value == value }.also {
+    private fun keyId(value: String) = keys.virtualIdFor(keys.hits.indexOfFirst { it.key.value == value }.also {
         assertTrue("No virtual key for $value", it >= 0)
-    }
+    })
     private val provider get() = checkNotNull(keys.accessibilityNodeProvider)
     private fun actions(id: Int) = checkNotNull(provider.createAccessibilityNodeInfo(id))
         .actionList.filter { it.label != null }
@@ -343,11 +345,15 @@ class KeyReleaseSafetyTest {
         ime.lang = "ru"
         ime.shift = 0
         keys.invalidateKeys()
-        assertNotEquals(action, actions(e).single().id)
+        val currentE=keyId("е")
+        assertNotEquals(e,currentE)
+        assertNull(provider.createAccessibilityNodeInfo(e))
+        assertNotEquals(action, actions(currentE).single().id)
         assertFalse(provider.performAction(e, action, null))
-        val current = actions(e).single().id
+        assertFalse(provider.performAction(currentE, action, null))
+        val current = actions(currentE).single().id
         ime.onStartInput(ime.editor, false)
-        assertFalse(provider.performAction(e, current, null))
+        assertFalse(provider.performAction(currentE, current, null))
         assertEquals("", text)
     }
 

@@ -21,7 +21,15 @@ class LowerRowTouchTest {
     // painted at y=339..471, between the second row ending at 309 and Space at 501.
     // Use fixed touch paths, independent of the hit detector and generated rects.
     private val ru="ячсмитьбю"
-    private val xs=listOf(180f,290f,360f,450f,540f,630f,720f,810f,900f)
+    private val pitch=1080f/11f
+    private val shiftSplit=pitch
+    private val deleteSplit=10*pitch
+    private val chToS=3*pitch
+    // At 1080 px the painted surfaces of Ч and Space overlap by just 9.5 px.
+    // A landing must be at least 6 px inside the intended key. For this
+    // pair choose a different vertical path for each direction.
+    private val xs=listOf(180f,278f,360f,450f,540f,630f,720f,810f,900f)
+    private fun spaceX(i:Int)=if(i==1)283f else xs[i]
 
     @Before fun init() {
         typing.setup()
@@ -73,7 +81,7 @@ class LowerRowTouchTest {
     @Test fun gapUnderLettersCanSettleOnSpace() {
         for(i in 1..7) {
             typing.set("а")
-            touch(xs[i],483f,xs[i],509f)
+            touch(spaceX(i),483f,spaceX(i),509f)
             assertEquals("x=${xs[i]}","а ",text)
         }
     }
@@ -87,7 +95,7 @@ class LowerRowTouchTest {
 
     @Test fun horizontalGapCanResolveEitherWayBetweenEveryPair() {
         for(i in 0 until ru.lastIndex) for(direction in listOf(-1,1)) {
-            val split=225f+i*90f
+            val split=(i+2)*pitch
             typing.set("")
             touch(split-direction*3f,405f,split+direction*24f,405f)
             val expected=if(direction>0)ru[i+1] else ru[i]
@@ -97,19 +105,19 @@ class LowerRowTouchTest {
 
     @Test fun gapsBesideShiftAndDeleteCanSettleOnLetters() {
         typing.set("а")
-        touch(132f,405f,159f,405f)
+        touch(shiftSplit-3f,405f,shiftSplit+24f,405f)
         assertEquals("ая",text)
         assertEquals(0,typing.ime.shift)
-        touch(948f,405f,921f,405f)
+        touch(deleteSplit+3f,405f,deleteSplit-24f,405f)
         assertEquals("аяю",text)
     }
 
     @Test fun rollingTowardShiftOrDeleteCannotTurnALetterIntoACommand() {
         typing.set("а")
-        touch(138f,405f,111f,405f)
+        touch(shiftSplit+3f,405f,shiftSplit-24f,405f)
         assertEquals("ая",text)
         assertEquals(0,typing.ime.shift)
-        touch(942f,405f,969f,405f)
+        touch(deleteSplit-3f,405f,deleteSplit+24f,405f)
         assertEquals("аяю",text)
     }
 
@@ -121,21 +129,21 @@ class LowerRowTouchTest {
         }
         for(i in 1..7) {
             typing.set("")
-            touch(xs[i],504f,xs[i],462f)
+            touch(spaceX(i),504f,spaceX(i),462f)
             assertEquals("space at x=${xs[i]}"," ",text)
         }
         typing.set("")
-        touch(573f,405f,609f,405f)
+        touch(6*pitch-12f,405f,6*pitch+24f,405f)
         assertEquals("и",text)
     }
 
     @Test fun paintedShiftDeleteAndReturnRemainUsable() {
         typing.set("а")
-        touch(123f,405f,159f,405f)
+        touch(shiftSplit-12f,405f,shiftSplit+24f,405f)
         assertEquals(1,typing.ime.shift)
         touch(540f,405f,540f,405f)
         assertEquals("аИ",text)
-        touch(957f,405f,921f,405f)
+        touch(deleteSplit+12f,405f,deleteSplit-24f,405f)
         assertEquals("а",text)
         touch(900f,504f,900f,468f)
         assertEquals("а\n",text)
@@ -177,11 +185,11 @@ class LowerRowTouchTest {
     @Test fun shortItRollOntoSpaceCannotStartWordRecognition() {
         val t=SystemClock.uptimeMillis()
         send(MotionEvent.obtain(t,t,MotionEvent.ACTION_DOWN,540f,405f,0))
-        send(MotionEvent.obtain(t,t+30,MotionEvent.ACTION_MOVE,601f,445f,0))
+        send(MotionEvent.obtain(t,t+30,MotionEvent.ACTION_MOVE,6*pitch+16f,445f,0))
         assertFalse(keys.swiping)
-        send(MotionEvent.obtain(t,t+60,MotionEvent.ACTION_MOVE,604f,505f,0))
+        send(MotionEvent.obtain(t,t+60,MotionEvent.ACTION_MOVE,6*pitch+19f,505f,0))
         assertFalse(keys.swiping)
-        send(MotionEvent.obtain(t,t+72,MotionEvent.ACTION_UP,604f,505f,0))
+        send(MotionEvent.obtain(t,t+72,MotionEvent.ACTION_UP,6*pitch+19f,505f,0))
         assertEquals("и",text)
     }
 
@@ -205,18 +213,18 @@ class LowerRowTouchTest {
     }
 
     @Test fun smallCommandSideSliverBelongsToTheLetterButRestOfGapIsUnchanged() {
-        for((x,y,letter) in listOf(Triple(133f,405f,"я"),Triple(947f,405f,"ю"),
+        for((x,y,letter) in listOf(Triple(shiftSplit-2f,405f,"я"),Triple(deleteSplit+2f,405f,"ю"),
             Triple(180f,488f,"я"),Triple(900f,488f,"ю"))) {
             typing.set("а")
             touch(x,y,x,y)
             assertEquals("at $x / $y","а"+letter,text)
         }
         typing.set("а")
-        touch(130f,405f,130f,405f)
+        touch(shiftSplit-5f,405f,shiftSplit-5f,405f)
         assertEquals(1,typing.ime.shift)
         touch(540f,405f,540f,405f)
         assertEquals("аИ",text)
-        touch(950f,405f,950f,405f)
+        touch(deleteSplit+5f,405f,deleteSplit+5f,405f)
         assertEquals("а",text)
         touch(900f,491f,900f,491f)
         assertEquals("а\n",text)
@@ -226,13 +234,14 @@ class LowerRowTouchTest {
 
     @Test fun eitherEdgeCanSettleWhileAnotherThumbIsDown() {
         for(firstUp in 0..1) {
-            for((x,settled,letter) in listOf(Triple(130f,159f,"я"),Triple(950f,921f,"ю"))) {
+            for((x,settled,letter) in listOf(Triple(shiftSplit-5f,shiftSplit+24f,"я"),
+                Triple(deleteSplit+5f,deleteSplit-24f,"ю"))) {
                 typing.set("а")
                 overlap(x to 405f,settled to 405f,540f to 405f,540f to 405f,firstUp)
                 assertEquals("first up $firstUp, x=$x","а"+letter+"и",text)
             }
             typing.set("а")
-            overlap(123f to 405f,159f to 405f,900f to 491f,900f to 463f,firstUp)
+            overlap(shiftSplit-12f to 405f,shiftSplit+24f to 405f,900f to 491f,900f to 463f,firstUp)
             assertEquals("аЮ",text)
             assertEquals(0,typing.ime.shift)
         }
@@ -242,7 +251,7 @@ class LowerRowTouchTest {
         for(firstUp in 0..1) {
             typing.set("")
             typing.ime.key("shift")
-            overlap(540f to 405f,540f to 405f,947f to 405f,947f to 405f,firstUp)
+            overlap(540f to 405f,540f to 405f,deleteSplit+2f to 405f,deleteSplit+2f to 405f,firstUp)
             assertEquals("Ию",text)
             assertEquals(0,typing.ime.shift)
         }
@@ -251,9 +260,9 @@ class LowerRowTouchTest {
     @Test fun movingFarAwayClosesTheShortAdjustmentWindow() {
         typing.set("аб")
         val t=SystemClock.uptimeMillis()
-        send(MotionEvent.obtain(t,t,MotionEvent.ACTION_DOWN,950f,405f,0))
+        send(MotionEvent.obtain(t,t,MotionEvent.ACTION_DOWN,deleteSplit+5f,405f,0))
         send(MotionEvent.obtain(t,t+30,MotionEvent.ACTION_MOVE,750f,405f,0))
-        send(MotionEvent.obtain(t,t+60,MotionEvent.ACTION_UP,921f,405f,0))
+        send(MotionEvent.obtain(t,t+60,MotionEvent.ACTION_UP,deleteSplit-24f,405f,0))
         assertEquals("а",text)
     }
 
@@ -275,38 +284,117 @@ class LowerRowTouchTest {
         assertTrue(keys.track)
         send(typing.single(MotionEvent.ACTION_UP,540f,509f))
         assertEquals("а",text)
-        holdFromGap(950f,405f,921f,405f)
+        holdFromGap(deleteSplit+5f,405f,deleteSplit-24f,405f)
         assertFalse(keys.repeated)
-        send(typing.single(MotionEvent.ACTION_UP,921f,405f))
+        send(typing.single(MotionEvent.ACTION_UP,deleteSplit-24f,405f))
         assertEquals("аю",text)
     }
 
     @Test fun stationaryLetterBoundariesStaySymmetricAndDoNotCrossDiagonally() {
         for(i in 0 until ru.lastIndex) {
-            val x=225f+i*90f
+            val x=(i+2)*pitch
             typing.set("")
             touch(x-1f,405f,x-1f,405f)
             touch(x+1f,405f,x+1f,405f)
             assertEquals(ru.substring(i,i+2),text)
         }
         typing.set("а")
-        touch(947f,488f,947f,488f)
+        touch(deleteSplit+2f,488f,deleteSplit+2f,488f)
         assertEquals("а\n",text)
     }
 
     private fun tap(x:Float,y:Float=405f) = touch(x,y,x,y,move=false)
 
+    private val phoneWidths=listOf(320,360,390,430)
+
+    @Test fun allThreeRussianRowsShareElevenColumnsAtPhoneWidths() {
+        for(dp in phoneWidths) {
+            val w=dp*3
+            keys.layout(0,0,w,648)
+            for(shift in 0..2) {
+                typing.ime.shift=shift
+                keys.invalidateKeys()
+                val labels=if(shift==0)ru else ru.uppercase()
+                val expected=listOf(KeyboardModel.SHIFT)+labels.map{it.toString()}+KeyboardModel.DELETE
+                assertEquals(expected,keys.hits.drop(22).take(11).map{it.key.value})
+                for(row in 0..2) for(column in 0..10) {
+                    val r=keys.hits[row*11+column].rect
+                    val msg="width=$dp row=$row column=$column shift=$shift"
+                    assertEquals(msg,w*column/11f+9f,r.left,.002f)
+                    assertEquals(msg,w*(column+1)/11f-9f,r.right,.002f)
+                    assertEquals(msg,162f*row+15f,r.top,.001f)
+                    assertEquals(msg,162f*(row+1)-15f,r.bottom,.001f)
+                }
+            }
+        }
+    }
+
+    @Test fun everyOriginalV021CentreStillTypesTheSameKey() {
+        for(dp in phoneWidths) {
+            val w=dp*3
+            keys.layout(0,0,w,648)
+            val oldPitch=w/12f
+            typing.set("")
+            for(i in ru.indices)tap((i+2)*oldPitch)
+            assertEquals("letter centres width=$dp",ru,text)
+            tap(.75f*oldPitch)
+            assertEquals("Shift width=$dp",1,typing.ime.shift)
+            tap(6*oldPitch)
+            assertEquals(ru+"И",text)
+            tap(11.25f*oldPitch)
+            assertEquals("Delete width=$dp",ru,text)
+            assertEquals(0,typing.ime.shift)
+        }
+    }
+
+    @Test fun everyNewGapAndBothPaintedEdgesRemainStableAtPhoneWidths() {
+        for(dp in phoneWidths) {
+            val w=dp*3
+            keys.layout(0,0,w,648)
+            val step=w/11f
+            // Fixed pixel offsets from the expected split, independent of the hit grid.
+            for(i in 0 until ru.lastIndex) {
+                val x=(i+2)*step
+                typing.set("")
+                tap(x-1f)
+                tap(x+1f)
+                touch(x+3f,405f,x-24f,405f)
+                touch(x-3f,405f,x+24f,405f)
+                assertEquals("gap width=$dp index=$i",ru.substring(i,i+2).repeat(2),text)
+            }
+            for(i in ru.indices) {
+                val left=(i+1)*step
+                val right=(i+2)*step
+                typing.set("а")
+                touch(left+10f,405f,left-15f,405f)
+                touch(right-10f,405f,right+15f,405f)
+                assertEquals("painted width=$dp index=$i","а"+ru[i]+ru[i],text)
+                assertEquals(0,typing.ime.shift)
+            }
+            typing.set("а")
+            tap(step-2f)
+            tap(10*step+2f)
+            assertEquals("command margins width=$dp","аяю",text)
+            tap(step-5f)
+            assertEquals(1,typing.ime.shift)
+            tap(w*.5f)
+            assertEquals("real Shift width=$dp","аяюИ",text)
+            tap(10*step+5f)
+            assertEquals("real Delete width=$dp","аяю",text)
+        }
+    }
+
     private fun trainLeft() {
-        repeat(8) { tap(if(it%2==0)285f else 375f,420f) }
+        repeat(8) { tap((if(it%2==0)2.5f else 3.5f)*pitch+15f,420f) }
         typing.set("")
     }
 
     @Test fun consistentOffsetChangesOnlyNearHalfOfLetterGapOnThatSide() {
         trainLeft()
-        tap(317f) // 2 px past the default split towards С
-        tap(322f) // still in the gap but beyond the 1.5 dp limit
-        tap(325f) // painted С
-        tap(677f) // the other thumb is unbiased
+        tap(chToS+2f) // 2 px past the default split towards С
+        tap(chToS+7f) // still in the gap but beyond the 1.5 dp limit
+        tap(chToS+10f) // painted С
+        tap(7*pitch+2f) // the other thumb is unbiased
         assertEquals("чссь",text)
     }
 
@@ -320,44 +408,44 @@ class LowerRowTouchTest {
 
     @Test fun settlingAfterAnAdaptedLandingStillWins() {
         trainLeft()
-        touch(317f,405f,335f,405f)
+        touch(chToS+2f,405f,chToS+20f,405f)
         assertEquals("с",text)
     }
 
     @Test fun gapsCannotTeachTheModelAndCancelledTapsDoNotCount() {
         repeat(10) {
-            touch(317f,405f,345f,405f)
-            send(typing.single(MotionEvent.ACTION_DOWN,345f,405f))
-            send(typing.single(MotionEvent.ACTION_CANCEL,345f,405f))
+            touch(chToS+2f,405f,chToS+30f,405f)
+            send(typing.single(MotionEvent.ACTION_DOWN,chToS+30f,405f))
+            send(typing.single(MotionEvent.ACTION_CANCEL,chToS+30f,405f))
         }
         typing.set("")
-        tap(313f)
+        tap(chToS-2f)
         assertEquals("ч",text)
     }
 
     @Test fun noAdaptationInPrivateFieldsOrAcrossInputSessions() {
         trainLeft()
         typing.ime.session++
-        tap(317f)
+        tap(chToS+2f)
         assertEquals("с",text)
         trainLeft()
         typing.ime.privateField=true
         trainLeft()
-        tap(317f)
+        tap(chToS+2f)
         assertEquals("с",text)
         typing.ime.privateField=false
-        tap(317f)
+        tap(chToS+2f)
         assertEquals("сс",text)
     }
 
     @Test fun batchedMoveHonoursFirstDecisiveLanding() {
         val t=SystemClock.uptimeMillis()
-        send(MotionEvent.obtain(t,t,MotionEvent.ACTION_DOWN,317f,405f,0))
-        val move=MotionEvent.obtain(t,t+15,MotionEvent.ACTION_MOVE,298f,405f,0)
-        move.addBatch(t+28,334f,405f,1f,1f,0)
+        send(MotionEvent.obtain(t,t,MotionEvent.ACTION_DOWN,chToS+2f,405f,0))
+        val move=MotionEvent.obtain(t,t+15,MotionEvent.ACTION_MOVE,chToS-17f,405f,0)
+        move.addBatch(t+28,chToS+19f,405f,1f,1f,0)
         assertEquals(1,move.historySize)
         send(move)
-        send(MotionEvent.obtain(t,t+40,MotionEvent.ACTION_UP,334f,405f,0))
+        send(MotionEvent.obtain(t,t+40,MotionEvent.ACTION_UP,chToS+19f,405f,0))
         assertEquals("ч",text)
     }
 }

@@ -393,6 +393,15 @@ class DeviceTestRunner:Instrumentation(){
    main{
     val v=activeKeys()
     val d=v.d
+    // Each of the 11 columns has the same width and centre on all RU rows.
+    for(i in 0..10){
+     val top=v.hits[i].rect
+     for(index in intArrayOf(i+11,i+22)){
+      val key=v.hits[index].rect
+      check(kotlin.math.abs(top.centerX()-key.centerX())<.2f &&
+       kotlin.math.abs(top.width()-key.width())<.2f){"Misaligned column $i"}
+     }
+    }
     val rects=row.map{letter->v.hits.single{it.key.value==letter.toString()}.rect}
     fun stroke(x:Float,y:Float,toX:Float,toY:Float){
      val down=SystemClock.uptimeMillis()
@@ -439,7 +448,7 @@ class DeviceTestRunner:Instrumentation(){
  }
  private fun snapshotSettings(prefs:SharedPreferences):Map<String,Any?> {
   val keys=listOf("theme","language","recent","hand","spellcheck","autocorrect",
-    "suggestions","popup","haptic","personalWords","layoutCorrection","caps","period","smartSpacing","t9Level")
+    "suggestions","popup","haptic","personalWords",PersonalWords.FORMS,"layoutCorrection","caps","period","smartSpacing","t9Level")
   val values=prefs.all
   return keys.associateWith{key->values[key].let{if(it is Set<*>)it.toSet() else it}}
  }
@@ -529,6 +538,158 @@ class DeviceTestRunner:Instrumentation(){
    inject(MotionEvent.ACTION_DOWN,p,down,burst=true)
    inject(MotionEvent.ACTION_UP,p,down,burst=true)
   }
+ }
+ private fun interactionChecks(prefs:SharedPreferences){
+  val original=snapshotSettings(prefs).filterKeys{it in setOf("caps","autocorrect","suggestions","spellcheck","t9Level","language","personalWords",PersonalWords.FORMS)}
+  fun candidates():List<TextView>{
+   val row=ime.panel.getChildAt(0)as ViewGroup
+   return descendants(row).filterIsInstance<TextView>().filter{it.isClickable && it.isShown && it.width>0}
+  }
+  fun waitForMenu(first:String){
+   await("First expected suggestion in synthetic editor"){main{
+    candidates().firstOrNull()?.contentDescription?.toString()==first
+   }}
+  }
+  try{
+   main{check(prefs.edit().putBoolean("caps",false).putBoolean("autocorrect",true)
+      .putBoolean("suggestions",true).putBoolean("spellcheck",true)
+      .putString("t9Level","balanced").commit())}
+   case("D69 Multilingual continuations follow the phrase, including negation"){
+    for((language,lead,expected)in listOf(
+       Triple("ru","Как у вас ","дела"),Triple("ru","У нас нет ","времени"),
+       Triple("ru","У нас есть ","время"),Triple("en","How are you ","doing"))){
+     focus(value=lead,language=language)
+     waitForMenu(expected)
+     chooseCandidate(expected)
+     expect(lead+expected+" ","single continuation")
+    }
+   }
+   case("D70 Two independent typing errors and safe alternatives with real keys"){
+    focus(language="ru")
+    typeBurst("инфромцаия ");expect("информация ","double Russian typo")
+    tap("delete");expect("инфромцаия","restore both errors")
+    focus(language="en")
+    typeBurst("keyblsrd ");expect("keyboard ","double English typo")
+    focus(value="собщнеие",language="ru")
+    tap("space");expect("собщнеие ","uncertain word stays")
+   }
+   case("D71 Only deliberate next-word choices affect the current field"){
+    val start="Как у тебя "
+    focus(value=start,language="ru")
+    waitForMenu("дела")
+    val initial=main{candidates().map{it.contentDescription.toString()}}
+    check(initial.size==3){"Incomplete next-word menu"}
+    val pick=initial.last()
+    val generation=main{ime.session}
+    chooseCandidate(pick)
+    expect(start+pick+" ","selected continuation")
+    main{check(ime.session==generation);editor().setSelection(editor().length())}
+    typeBurst("как у тебя ")
+    waitForMenu(pick)
+    check(main{ime.session==generation && candidates().map{it.contentDescription.toString()}.toSet()==initial.toSet()})
+    focus(value=start,language="ru")
+    waitForMenu("дела")
+    check(main{ime.session!=generation})
+   }
+   case("D72 Two undos stop one automatic replacement, manual acceptance re-enables it"){
+    focus(value="вот ",language="ru")
+    val written=StringBuilder("вот ")
+    repeat(2){
+     typeBurst("ашибка ")
+     expect(written.toString()+"ошибка ","confident correction")
+     tap("delete");expect(written.toString()+"ашибка","undo")
+     tap("space");written.append("ашибка ")
+     expect(written.toString(),"literal space")
+    }
+    typeBurst("ашибка ")
+    written.append("ашибка ")
+    expect(written.toString(),"after two rejections")
+    typeBurst("ашибка")
+    await("Manual correction after two rejections"){main{
+     candidates().any{it.contentDescription=="ошибка" && (Build.VERSION.SDK_INT<30 || it.stateDescription==null)}
+    }}
+    chooseCandidate("ошибка");written.append("ошибка ")
+    expect(written.toString(),"manual acceptance")
+    typeBurst("ашибка ")
+    expect(written.toString()+"ошибка ","ordinary correction again")
+   }
+   case("D73 No loss of a draft on Delete behind a length-limited swipe"){
+    val field=main{activity.findViewById<EditText>(100)}
+    val filters=main{field.filters}
+    try{
+     focus(value="hello",language="en")
+     main{
+      field.filters=arrayOf(android.text.InputFilter.LengthFilter(5))
+      ime.swipe("world".toList())
+      check(ime.isDecodingGesture)
+      ime.key("delete")
+     }
+     await("Filtered gesture finishes"){main{!ime.isDecodingGesture}}
+     waitForIdleSync()
+     expect("hello","rejected gesture did not steal preceding word")
+     tap("delete");expect("hell","new delete still works")
+    }finally{main{field.filters=filters}}
+   }
+   case("D74 A language change keeps the space after a completed swipe"){
+    focus(language="en")
+    main{ime.swipe("helo".toList())}
+    expect("hello","English gesture")
+    val globe=main{descendants(ime.panel).single{it.isShown && it.isClickable && it.contentDescription=="Переключить русский и английский"}}
+    tapView(globe)
+    await("Russian grid"){main{ime.lang=="ru" && activeKeys().hits.any{it.key.value=="д"}}}
+    tap("д");expect("hello д","next language")
+   }
+   case("D75 Deliberate taps after a centred two-thumb pattern stay on the lower row"){
+    focus(language="ru",value="а")
+    val seed=point("и")
+    val density=main{activeKeys().d}
+    repeat(12){i->
+     val p=seed.first+(if(i%2==0)-5f else 5f)*density to seed.second
+     val down=SystemClock.uptimeMillis()
+     inject(MotionEvent.ACTION_DOWN,p,down,burst=true)
+     inject(MotionEvent.ACTION_UP,p,down,burst=true)
+    }
+    typeBurst("ячсмитьбю")
+    expect("а"+"и".repeat(12)+"ячсмитьбю","no neighbouring action")
+   }
+   case("D76 Explicit personal spelling is a suggestion only in ordinary text"){
+    val sample="Кванторика"
+    main{
+     // Exercise the new spelling without temporarily discarding any saved entry.
+     val words=prefs.getStringSet("personalWords",emptySet()).orEmpty()+sample.lowercase()
+     val forms=prefs.getStringSet(PersonalWords.FORMS,emptySet()).orEmpty()+sample
+     check(prefs.edit().putStringSet("personalWords",words).putStringSet(PersonalWords.FORMS,forms).commit())
+    }
+    focus(language="ru",value="проект кван")
+    chooseCandidate(sample);expect("проект Кванторика ","preserve saved spelling")
+    tap("delete");expect("проект кван","restore original prefix")
+    focus(language="ru",value="проект кванторика")
+    tap("space");expect("проект кванторика ","do not force spelling")
+    focus(id=104,language="ru",value="кван")
+    await("Protected field does not show saved spellings"){main{ime.privateField && candidates().none{it.contentDescription==sample}}}
+   }
+   case("D77 Filtered replacement and undo preserve the word and its neighbours"){
+    val field=main{activity.findViewById<EditText>(100)}
+    val prior=main{field.filters}
+    fun block(word:String){main{
+     field.filters=prior+android.text.InputFilter{source,start,end,_,_,_->
+      if(source.subSequence(start,end).toString()==word)"" else null
+     }
+    }}
+    try{
+     focus(language="ru",value="это приветт")
+     block("привет ")
+     tap("space");expect("это приветт ","editor refused the shorter correction")
+     main{field.filters=prior}
+     focus(language="ru",value="тут ашибка")
+     tap("space");expect("тут ошибка ","correction")
+     block("ашибка")
+     tap("delete");expect("тут ошибка ","undo declined by editor")
+     main{field.filters=prior}
+     tap("delete");expect("тут ошибка","delete remains available")
+    }finally{main{field.filters=prior}}
+   }
+  }finally{main{restoreSettings(prefs,original)}}
  }
  private fun writingChecks(prefs:SharedPreferences){
   val previous=snapshotSettings(prefs).filterKeys{it in setOf("caps","autocorrect","suggestions","spellcheck","t9Level")}
@@ -960,6 +1121,7 @@ class DeviceTestRunner:Instrumentation(){
    }
    case("D36 Explicit literal, personal word and no accidental learning"){
     val original=main{ime.prefs.getStringSet("personalWords",emptySet()).orEmpty().toSet()}
+    val originalForms=main{ime.prefs.getStringSet(PersonalWords.FORMS,null)?.toSet()}
     try {
      focus(language="ru",value="Ашибка")
      chooseCandidate("Ашибка");expect("Ашибка ")
@@ -970,7 +1132,7 @@ class DeviceTestRunner:Instrumentation(){
      tap("space");expect("Ашибка ")
      focus(language="ru",value="ашибка");tap("space");expect("ашибка ")
     }finally{
-     main{ime.prefs.edit().putStringSet("personalWords",original).commit()}
+     main{ime.prefs.edit().putStringSet("personalWords",original).putStringSet(PersonalWords.FORMS,originalForms).commit()}
     }
    }
    case("D37 Native fast input including real substitutions"){
@@ -1127,6 +1289,7 @@ class DeviceTestRunner:Instrumentation(){
     }
     finally{noCapture=previousNoCapture}
    }
+   if(selectedCases.any{it in listOf("D69","D70","D71","D72","D73","D74","D75","D76","D77")})interactionChecks(prefs)
    if(selectedCases.contains("D39"))case("D39 RuStore preview on an emulator only"){storeScreens()}
    case("D24 Grouped settings light dark and switch persistence"){
     check(ownWindow()){"Test interrupted before settings"}

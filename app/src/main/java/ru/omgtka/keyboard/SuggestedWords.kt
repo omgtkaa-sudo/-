@@ -12,8 +12,12 @@ internal object SuggestedWords {
     )
     private val roots = listOf("хуй","хуе","хуё","хуя","хуи","бляд","блять","ебан","ёбан","пизд","ебат",
         "fuck","motherfuck","shit","bullshit","bitch","asshole","pornograph")
-    fun allow(normalized:String):Boolean {
-        if(!BuildConfig.STORE_EDITION || normalized.length<3)return true
+    fun allow(normalized:String) = !BuildConfig.STORE_EDITION || allowUnsolicited(normalized)
+
+    // Proactive predictions from a public corpus have no typed prefix.
+    // This filter is never applied to a user's own words or shortcuts.
+    fun allowUnsolicited(normalized:String):Boolean {
+        if(normalized.length<3)return true
         if(normalized in exact)return false
         return roots.none{normalized.startsWith(it)}
     }

@@ -115,9 +115,9 @@ class EverydayTypingTest {
         assertEquals("Привет. Пр",text.toString())
     }
 
-    @Test fun accessibilityReceivesTheCurrentLayoutIncludingReusedButtonIds() {
+    @Test fun accessibilityReceivesTheCurrentLayoutIncludingCaseChanges() {
         val provider=checkNotNull(keys.accessibilityNodeProvider)
-        fun labels()=keys.hits.indices.map { checkNotNull(provider.createAccessibilityNodeInfo(it)).text.toString() }
+        fun labels()=keys.hits.indices.map { checkNotNull(provider.createAccessibilityNodeInfo(keys.virtualIdFor(it))).text.toString() }
         fun changed() {
             val event=AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
             event.contentChangeTypes=AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT
@@ -150,7 +150,7 @@ class EverydayTypingTest {
 
     @Test fun accessibilityFocusMovesClearsAndCannotActivateAnOldLayout() {
         val provider=checkNotNull(keys.accessibilityNodeProvider)
-        fun id(s:String)=keys.hits.indexOfFirst { it.key.value==s }.also { assertTrue(it>=0) }
+        fun id(s:String)=keys.virtualIdFor(keys.hits.indexOfFirst { it.key.value==s }.also { assertTrue(it>=0) })
         fun info(i:Int)=checkNotNull(provider.createAccessibilityNodeInfo(i))
         fun focus(i:Int)=provider.performAction(i,AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,null)
         fun clear(i:Int)=provider.performAction(i,AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS,null)
@@ -169,7 +169,7 @@ class EverydayTypingTest {
         assertNull(focused())
         assertFalse(clear(second))
         assertTrue(focus(first))
-        val last=keys.hits.lastIndex
+        val last=keys.virtualIdFor(keys.hits.lastIndex)
         assertTrue(provider.performAction(id("layer"),AccessibilityNodeInfo.ACTION_CLICK,null))
         assertNull(focused())
         assertNull(provider.createAccessibilityNodeInfo(last))

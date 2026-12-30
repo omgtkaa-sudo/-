@@ -96,4 +96,14 @@ class CityNamesTest {
         expect("пересадка в ", "Минеральных Водах")
         expect("в городе ", "Минеральные Воды")
     }
+
+    @Test fun travelPlansInPresentAndFutureKeepLocationAndProductSeparate() {
+        for (prefix in listOf("сегодня прилетаем в ", "приеду в ", "прилетим в ", "прибываем в ")) {
+            expect(prefix, "Минеральные Воды")
+            assertNull(prefix, CityNames.replacement("воды", prefix))
+        }
+        for (prefix in listOf("пробуем ", "растворить в ", "самолёт везёт ", "прилетим\nв ")) {
+            assertNull(prefix, CityNames.replacement("минеральные воды", prefix))
+        }
+    }
 }

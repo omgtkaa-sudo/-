@@ -97,6 +97,50 @@ class KeyPreviewTest {
     }
 
     @Test @Config(qualifiers="w360dp-h780dp-xxhdpi")
+    fun suggestedWordsAndLanguageMarkAtPhoneDensity(){
+        for(theme in listOf("light","dark"))for(language in listOf("ru","en")){
+            setup(theme,language,"center",1080)
+            ime.shift=0
+            keys.build()
+            val russian=language=="ru"
+            val parts=if(russian)listOf("Как","у","тебя")else listOf("How","are","you")
+            val picks=LexiconCache.get(ime).nextWords(parts.joinToString(" ",postfix=" "),language)
+            assertEquals(3,picks.size)
+            panel.setCandidates(picks,original=false)
+            fun render(name:String){
+                panel.measure(View.MeasureSpec.makeMeasureSpec(1080,View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(2400,View.MeasureSpec.AT_MOST))
+                panel.layout(0,0,1080,panel.measuredHeight)
+                val image=shot("$name-$language-$theme")
+                val r=keys.hits.single{it.key.value==KeyboardModel.SPACE}.rect
+                val b=Rect()
+                keys.getDrawingRect(b)
+                panel.offsetDescendantRectToMyCoords(keys,b)
+                val middle=image.getPixel(b.left+r.centerX().toInt(),b.top+r.centerY().toInt())
+                var ink=0
+                for(y in 1..50)for(x in 8..95){
+                    val p=image.getPixel(b.left+r.right.toInt()-x,b.top+r.bottom.toInt()-y)
+                    if(kotlin.math.abs(android.graphics.Color.red(p)-android.graphics.Color.red(middle))>80)ink++
+                }
+                assertTrue("Missing language label",ink>60)
+                assertEquals(1080,image.width)
+                assertEquals(906,image.height)
+                image.recycle()
+            }
+            render("conversation")
+            val typo=if(russian)"Пожалуста"else "keyblsrd"
+            val dictionary=LexiconCache.get(ime)
+            val correct=checkNotNull(dictionary.correction(typo,language))
+            assertEquals(if(russian)"Пожалуйста" else "keyboard",correct)
+            // Capitalized two-error tokens can be names. Never advertise
+            // an automatic correction for them in balanced mode.
+            if(!russian)assertNull(dictionary.correction("Keyblsrd",language))
+            panel.setCandidates(listOf(typo,correct),misspelled=true,automatic=correct,canSave=true)
+            render("correction")
+        }
+    }
+
+    @Test @Config(qualifiers="w360dp-h780dp-xxhdpi")
     fun inkIsCenteredOnEveryKeyAtPhoneDensity(){
         for(lang in listOf("ru","en"))for(shift in 0..1){
             setup("dark",lang,"center",1080)

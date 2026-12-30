@@ -41,13 +41,24 @@ class EmojiCell @JvmOverloads constructor(context:Context,val font:Typeface=Type
 }
 
 class EmojiCategoryView @JvmOverloads constructor(context:Context,val kind:String="recent",val title:String="Недавние",val dark:Boolean=false):View(context){
- private val paint=Paint(3)
+ private val paint=Paint(Paint.ANTI_ALIAS_FLAG)
+ private val palette=KeyboardAppearance.of(dark)
  private val outline=Path()
  init{isClickable=true;isFocusable=true;contentDescription=title}
  override fun onDraw(canvas:Canvas){
-  val saved=canvas.save();val size=minOf(width,height).toFloat();canvas.translate((width-size)/2,(height-size)/2);canvas.scale(size/40,size/40)
-  paint.style=Paint.Style.FILL;paint.color=if(dark)0xFF505056.toInt()else 0xFFD8DAE0.toInt();if(isSelected)canvas.drawCircle(20f,20f,16f,paint)
-  paint.style=Paint.Style.STROKE;paint.strokeWidth=1.5f;paint.strokeCap=Paint.Cap.ROUND;paint.strokeJoin=Paint.Join.ROUND;paint.color=if(dark)0xFFE4E4EA.toInt()else 0xFF56565F.toInt()
+  val saved=canvas.save()
+  val size=minOf(width,height).toFloat()
+  canvas.translate((width-size)/2,(height-size)/2)
+  canvas.scale(size/40,size/40)
+  val active=isSelected || isPressed
+  paint.style=Paint.Style.FILL
+  paint.color=if(dark)0xFF50545F.toInt()else Color.WHITE
+  if(active)canvas.drawCircle(20f,20f,16.5f,paint)
+  paint.style=Paint.Style.STROKE
+  paint.strokeWidth=if(active)1.9f else 1.65f
+  paint.strokeCap=Paint.Cap.ROUND
+  paint.strokeJoin=Paint.Join.ROUND
+  paint.color=if(active)palette.link else palette.secondary
   when(kind){
    "recent"->{canvas.drawCircle(20f,20f,9f,paint);canvas.drawLine(20f,14f,20f,20f,paint);canvas.drawLine(20f,20f,25f,23f,paint)}
    "Smileys & Emotion"->{canvas.drawCircle(20f,20f,10f,paint);canvas.drawPoint(16f,17f,paint);canvas.drawPoint(24f,17f,paint);canvas.drawArc(15f,17f,25f,26f,15f,150f,false,paint)}
@@ -61,7 +72,12 @@ class EmojiCategoryView @JvmOverloads constructor(context:Context,val kind:Strin
    else->{canvas.drawLine(13f,30f,13f,10f,paint);canvas.drawRect(13f,10f,29f,21f,paint)}
   };canvas.restoreToCount(saved)
  }
- override fun setSelected(selected:Boolean){super.setSelected(selected);invalidate()}
+ override fun setSelected(selected:Boolean){
+  if(isSelected==selected)return
+  super.setSelected(selected)
+  invalidate()
+ }
+ override fun drawableStateChanged(){super.drawableStateChanged();invalidate()}
  override fun onInitializeAccessibilityNodeInfo(info:AccessibilityNodeInfo){super.onInitializeAccessibilityNodeInfo(info);info.className="android.widget.Button";info.isSelected=isSelected}
  override fun performClick():Boolean{super.performClick();return true}
 }

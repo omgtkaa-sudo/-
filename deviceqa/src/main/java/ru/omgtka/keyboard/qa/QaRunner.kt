@@ -393,6 +393,48 @@ class QaRunner:Instrumentation() {
     expectCursorAtEnd("Витюша")
    }
   }
+  if("Q45" in selectedCases)case("Q45 Next word follows grammar and can be tapped outside the keyboard app"){
+   inRussianTextEditor{
+    for((lead,word) in listOf("Как у тебя " to "дела","У нас нет " to "времени","У нас есть " to "время")){
+     focus(host.text,lead)
+     await("Phrase in own editor"){language()=="ru" && find(word)!=null}
+     tap(word)
+     expectCursorAtEnd(lead+word+" ")
+    }
+   }
+  }
+  if("Q46" in selectedCases)case("Q46 Double typo on space with immediate undo, then protect everyday words"){
+   inRussianTextEditor{
+    focus(host.text,"Вот инфромцаия")
+    tap("Пробел");expectCursorAtEnd("Вот информация ")
+    tap("Вернуть «инфромцаия»")
+    expectCursorAtEnd("Вот инфромцаия ")
+    for(raw in listOf("Я слушаю каверы","Пишу мессенджеру","Вот бадлон")){
+     focus(host.text,raw)
+     tap("Пробел");expectCursorAtEnd(raw+" ")
+    }
+   }
+  }
+  if("Q47" in selectedCases)case("Q47 Explicit spelling choice applies only to the same external field"){
+   inRussianTextEditor{
+    val lead="Вот "
+    focus(host.text,lead)
+    val part="ашибка"
+    repeat(2){index->
+     for(letter in part)tap(letter.toString())
+     await("Both spelling choices visible"){find("ошибка")!=null && find(part)!=null}
+     tap(part)
+     expectCursorAtEnd(lead+(part+" ").repeat(index+1))
+    }
+    for(letter in part)tap(letter.toString())
+    tap("Пробел")
+    expectCursorAtEnd(lead+(part+" ").repeat(3))
+    focus(host.number)
+    focus(host.text,lead+part)
+    tap("Пробел")
+    expectCursorAtEnd(lead+"ошибка ")
+   }
+  }
   if("Q44" in selectedCases)case("Q44 Names, compound city, hyphen and undo after returning to a corrected word"){
    inRussianTextEditor{
     // A nonempty sentence prevents automatic sentence case from masking a missed name.

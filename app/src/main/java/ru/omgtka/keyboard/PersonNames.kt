@@ -75,7 +75,8 @@ internal object PersonNames {
         "семён", "семёна", "семёну", "семёном", "семёне", "лёни", "лёней")
     private val guarded = address + objectForms + fromForms + toForms + withForms + guardedGenitives
     private val introductions = setOf("зовут", "зовется", "зовётся", "имя", "подруга", "друг",
-        "коллега", "брат", "сестра", "сын", "дочь", "дочка")
+        "коллега", "брат", "сестра", "сын", "дочь", "дочка", "сосед", "соседка",
+        "приятель", "приятельница", "одноклассник", "одноклассница")
     private val greetings = setOf("привет", "здравствуй", "здравствуйте", "спасибо",
         "слушай", "послушай", "извини", "простите", "прости", "поздравляю", "эй", "позвонил", "позвонила")
     // Expand only listed verbs, once. «пригласил/а/и» and
@@ -110,7 +111,9 @@ internal object PersonNames {
         "передай", "передайте", "расскажи", "скажи", "скажите", "отправь", "перешли", "покажи")
     private val drinkMeasures = setOf("бутылка", "бутылку", "бутылки", "бутылок", "стакан", "стакана",
         "стаканов", "бокал", "бокала", "бокалов", "рюмка", "рюмку", "рюмки", "рюмок", "литр", "литра",
-        "литров", "л", "мл", "миллилитров", "грамм", "граммов", "капля", "каплю", "капель", "глоток")
+        "литров", "л", "мл", "миллилитров", "грамм", "граммов", "капля", "каплю", "капель", "глоток",
+        "глотка", "глотков", "немного", "много", "мало", "побольше", "поменьше", "чуть", "сколько",
+        "крепкого", "темного", "тёмного", "светлого", "белого", "кубинского", "выдержанного")
 
     private val visits = setOf("иду", "еду", "пойду", "поеду", "зайду", "зашел", "зашла")
     private val company = pastForms("встретился", "познакомился", "поговорил", "созвонился",
@@ -122,8 +125,9 @@ internal object PersonNames {
         "ночую", "гостях", "гостим")
     // An ambiguous genitive after «от» needs evidence of a sender.
     private val correspondence = setOf("письмо", "письма", "записка", "записку", "записки",
-        "сообщение", "сообщения", "смс", "звонок", "звонки", "ответ", "ответы", "привет",
-        "приглашение", "поздравление", "поздравления", "открытка", "открытку")
+        "сообщение", "сообщения", "смс", "звонок", "звонка", "звонки", "ответ", "ответа", "ответы", "привет",
+        "приглашение", "приглашения", "поздравление", "поздравления", "открытка", "открытку", "открытки")
+    private val conversation = setOf("разговора", "созвона", "беседы", "переписки", "знакомства")
     private val genitivePrepositions = setOf("у", "от", "для", "без", "после", "нет")
     private val closeNames = setOf("коле", "свете", "соне", "оле", "алле")
     private val yoStems = listOf("алён", "алёш", "артём", "лён", "лёш", "пётр", "серёг", "серёж", "стёп", "фёдор")
@@ -168,8 +172,18 @@ internal object PersonNames {
         }
         if (word in toForms) {
             val signals = if (word == "марку") recipient else message
+            // In «передай привет Боре и Соне» the first recipient must
+            // already look like a name. Do not infer this from «и» alone.
+            if (prev == "и" && prior != null && prior in forms && prior.last() in "еую" &&
+                TextUnits.plainWordsBefore(before, 3).getOrNull(0) in signals) {
+                val left = preceding.dropLast(1).trimEnd(' ', '\u00a0')
+                if (left.getOrNull(left.length - prior.length)?.isUpperCase() == true) return true
+            }
             return prev in signals || prev == "к" && (word in closeNames || prior in visits)
         }
-        return word in withForms && prev == "с" && prior in company
+        if (word !in withForms || prev != "с") return false
+        if (prior in company) return true
+        // A time reference to a conversation is stronger than «с надеждой».
+        return prior in conversation && TextUnits.plainWordsBefore(before, 3).firstOrNull() == "после"
     }
 }
